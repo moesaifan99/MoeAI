@@ -1,18 +1,47 @@
 name: Build IPA
-on: [push, workflow_dispatch]
+
+on:
+  push:
+    branches: ["**"]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
 jobs:
   build:
-    runs-on: macos-15-intel
+    runs-on: macos-26
     steps:
-      - uses: actions/checkout@v4
-      - run: brew install xcodegen
-      - run: xcodegen generate
-      - run: xcodebuild -project CutAI.xcodeproj -scheme CutAI -configuration Release -sdk iphoneos -derivedDataPath build CODE_SIGNING_ALLOWED=NO build
-      - run: |
-          mkdir Payload
+      - name: Check out source
+        uses: actions/checkout@v4
+
+      - name: Install XcodeGen
+        run: brew install xcodegen
+
+      - name: Generate Xcode project
+        run: xcodegen generate
+
+      - name: Build unsigned iOS app
+        run: |
+          xcodebuild \
+            -project CutAI.xcodeproj \
+            -scheme CutAI \
+            -configuration Release \
+            -sdk iphoneos \
+            -derivedDataPath build \
+            CODE_SIGNING_ALLOWED=NO \
+            build
+
+      - name: Package IPA
+        run: |
+          mkdir -p Payload
           cp -R build/Build/Products/Release-iphoneos/CutAI.app Payload/
-          zip -r CutAI.ipa Payload
-      - uses: actions/upload-artifact@v4
+          /usr/bin/ditto -c -k --sequesterRsrc --keepParent Payload CutAI.ipa
+
+      - name: Upload IPA artifact
+        uses: actions/upload-artifact@v4
         with:
           name: CutAI-ipa
           path: CutAI.ipa
+          if-no-files-found: error
+          retention-days: 14

@@ -1,0 +1,6 @@
+# Generated build output
+dist/
+build/
+DerivedData/
+*.ipa
+*.xcarchive

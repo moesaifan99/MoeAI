@@ -14,6 +14,12 @@ enum Server {
         return try check(await URLSession.shared.data(for: request))
     }
 
+    static func get(_ server: URL, _ path: String) async throws -> [String: Any] {
+        var request = URLRequest(url: server.appendingPathComponent(path))
+        request.httpMethod = "GET"
+        return try check(await URLSession.shared.data(for: request))
+    }
+
     static func upload(_ server: URL, _ file: URL) async throws -> String {
         let boundary = UUID().uuidString
         let temp = FileManager.default.temporaryDirectory.appendingPathComponent(boundary)
