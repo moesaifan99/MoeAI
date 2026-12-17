@@ -1,0 +1,18 @@
+name: Build IPA
+on: [push, workflow_dispatch]
+jobs:
+  build:
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: brew install xcodegen
+      - run: xcodegen generate
+      - run: xcodebuild -project CutAI.xcodeproj -scheme CutAI -configuration Release -sdk iphoneos -derivedDataPath build CODE_SIGNING_ALLOWED=NO build
+      - run: |
+          mkdir Payload
+          cp -R build/Build/Products/Release-iphoneos/CutAI.app Payload/
+          zip -r CutAI.ipa Payload
+      - uses: actions/upload-artifact@v4
+        with:
+          name: CutAI-ipa
+          path: CutAI.ipa

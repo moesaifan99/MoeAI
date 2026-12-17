@@ -1,0 +1,16 @@
+name: CutAI
+options:
+  bundleIdPrefix: com.cutai
+targets:
+  CutAI:
+    type: application
+    platform: iOS
+    deploymentTarget: "17.0"
+    sources: [Sources]
+    info:
+      path: Info.plist
+      properties:
+        NSMicrophoneUsageDescription: Records a test clip from the mic you pick.
+        NSCameraUsageDescription: Records your takes.
+        NSPhotoLibraryAddUsageDescription: Saves finished videos.
+        UILaunchScreen: {}
