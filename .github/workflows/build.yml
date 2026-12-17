@@ -1,3 +1,4 @@
+
 name: Build IPA
 
 on:
@@ -10,16 +11,28 @@ permissions:
 
 jobs:
   build:
-    runs-on: macos-26
+    runs-on: macos-15
+
     steps:
       - name: Check out source
         uses: actions/checkout@v4
 
-      - name: Install XcodeGen
-        run: brew install xcodegen
+      - name: Check XcodeGen
+        run: |
+          if ! command -v xcodegen >/dev/null 2>&1; then
+            brew install xcodegen
+          fi
 
       - name: Generate Xcode project
         run: xcodegen generate
+
+      - name: Cache Xcode build data
+        uses: actions/cache@v4
+        with:
+          path: build
+          key: ${{ runner.os }}-xcode-${{ hashFiles('project.yml', 'Sources/**') }}
+          restore-keys: |
+            ${{ runner.os }}-xcode-
 
       - name: Build unsigned iOS app
         run: |
