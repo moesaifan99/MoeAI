@@ -1,356 +1,53 @@
 import SwiftUI
+import UIKit
 import AVFoundation
 import AVKit
-import Combine
 
-final class Camera: NSObject, ObservableObject, AVCaptureFileOutputRecordingDelegate {
-    let session = AVCaptureSession()
-    private let output = AVCaptureMovieFileOutput()
-    private let audio = AVAudioSession.sharedInstance()
-    private let queue = DispatchQueue(label: "cutai.camera")
-    private var device: AVCaptureDevice?
-    private var recordingStartedAt: Date?
-    private var elapsedTimer: Timer?
-    @Published var mics: [AVAudioSessionPortDescription] = []
-    @Published var mic = "none"
-    @Published var recording = false
-    @Published var takes: [URL] = []
-    @Published var status = ""
-    @Published var busy = false
-    @Published var quality = "4K"
-    @Published var fps = 30
-    @Published var flash = false
-    @Published var supportedFPS: [Int] = [30]
-    @Published var zoom: CGFloat = 1.0
-    @Published var elapsedSeconds: TimeInterval = 0
-    @Published var takeDurations: [URL: TimeInterval] = [:]
-    @Published var takeSizes: [URL: Int64] = [:]
-    @Published var currentTakeNumber = 1
-    private let folder = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0]
-
-    func start() {
-        loadTakes()
-        AVCaptureDevice.requestAccess(for: .video) { video in
-            AVCaptureDevice.requestAccess(for: .audio) { sound in
-                guard video && sound else { return self.say("Allow camera and mic in Settings.") }
-                self.queue.async { self.configure() }
-            }
-        }
-    }
-
-    private func configure() {
-        do {
-            try audio.setCategory(.playAndRecord, mode: .videoRecording, options: [.allowBluetooth, .defaultToSpeaker])
-            try audio.setActive(true)
-            if let savedUID = UserDefaults.standard.string(forKey: "cutaiPreferredMicUID"),
-               let savedInput = audio.availableInputs?.first(where: { $0.uid == savedUID }) {
-                try audio.setPreferredInput(savedInput)
-            } else if let external = audio.availableInputs?.first(where: {
-                [.usbAudio, .bluetoothHFP, .headsetMic, .lineIn].contains($0.portType)
-            }) {
-                try audio.setPreferredInput(external)
-            }
-
-            session.beginConfiguration()
-            session.automaticallyConfiguresApplicationAudioSession = false
-            if session.canSetSessionPreset(.inputPriority) { session.sessionPreset = .inputPriority }
-            let camera = AVCaptureDevice.default(.builtInWideAngleCamera, for: .video, position: .back)
-            guard let camera else { throw Failure("No back camera is available.") }
-            device = camera
-            let videoInput = try AVCaptureDeviceInput(device: camera)
-            if session.canAddInput(videoInput) { session.addInput(videoInput) }
-            if let audioDevice = AVCaptureDevice.default(for: .audio) {
-                let audioInput = try AVCaptureDeviceInput(device: audioDevice)
-                if session.canAddInput(audioInput) { session.addInput(audioInput) }
-            }
-            if session.canAddOutput(output) { session.addOutput(output) }
-            session.commitConfiguration()
-            applyCaptureSettings()
-            session.startRunning()
-        } catch {
-            say(error.localizedDescription)
-        }
-        refresh()
-    }
-
-    private func applyCaptureSettings() {
-        guard let device else { return }
-        do {
-            try device.lockForConfiguration()
-            defer { device.unlockForConfiguration() }
-            let targetWidth = quality == "4K" ? 3840 : 1920
-            let targetHeight = quality == "4K" ? 2160 : 1080
-            let matching = device.formats.filter { format in
-                let dimensions = CMVideoFormatDescriptionGetDimensions(format.formatDescription)
-                return Int(dimensions.width) >= (quality == "4K" ? 3000 : 1280)
-                    && Int(dimensions.height) >= (quality == "4K" ? 2000 : 720)
-            }
-            let candidates = matching.isEmpty ? device.formats : matching
-            let available = Set(candidates.flatMap { format in
-                format.videoSupportedFrameRateRanges.flatMap { range in
-                    [30, 60, 120].filter { Double($0) >= range.minFrameRate && Double($0) <= range.maxFrameRate }
-                }
-            })
-            let rates = available.sorted()
-            let actualFPS = rates.contains(fps) ? fps : (rates.min(by: { abs($0 - fps) < abs($1 - fps) }) ?? 30)
-            let chosen = candidates
-                .filter { format in format.videoSupportedFrameRateRanges.contains {
-                    Double(actualFPS) >= $0.minFrameRate && Double(actualFPS) <= $0.maxFrameRate
-                }}
-                .min { lhs, rhs in
-                    let a = CMVideoFormatDescriptionGetDimensions(lhs.formatDescription)
-                    let b = CMVideoFormatDescriptionGetDimensions(rhs.formatDescription)
-                    let areaA = Int(a.width) * Int(a.height)
-                    let areaB = Int(b.width) * Int(b.height)
-                    let targetArea = targetWidth * targetHeight
-                    return abs(areaA - targetArea) < abs(areaB - targetArea)
-                }
-            if let chosen {
-                device.activeFormat = chosen
-                device.activeVideoMinFrameDuration = CMTime(value: 1, timescale: CMTimeScale(actualFPS))
-                device.activeVideoMaxFrameDuration = CMTime(value: 1, timescale: CMTimeScale(actualFPS))
-                DispatchQueue.main.async {
-                    self.supportedFPS = rates.isEmpty ? [30] : rates
-                    if self.fps != actualFPS { self.fps = actualFPS }
-                }
-                let dimensions = CMVideoFormatDescriptionGetDimensions(chosen.formatDescription)
-                if Int(dimensions.width) < targetWidth || Int(dimensions.height) < targetHeight {
-                    DispatchQueue.main.async { self.status = "This camera cannot provide the selected resolution at \(actualFPS) FPS." }
-                }
-            }
-            if device.isFocusModeSupported(.continuousAutoFocus) { device.focusMode = .continuousAutoFocus }
-            if device.isExposureModeSupported(.continuousAutoExposure) { device.exposureMode = .continuousAutoExposure }
-            if device.hasTorch {
-                if flash { try device.setTorchModeOn(level: 1.0) }
-                else if device.isTorchModeSupported(.off) { device.torchMode = .off }
-            }
-            let clampedZoom = min(max(zoom, 1.0), device.activeFormat.videoMaxZoomFactor)
-            device.videoZoomFactor = clampedZoom
-            DispatchQueue.main.async { self.zoom = clampedZoom }
-        } catch {
-            say("Camera setting unavailable: \(error.localizedDescription)")
-        }
-    }
-
-    func focus(at point: CGPoint) {
-        queue.async {
-            guard let device = self.device else { return }
-            do {
-                try device.lockForConfiguration()
-                defer { device.unlockForConfiguration() }
-                let p = CGPoint(x: min(max(point.x, 0), 1), y: min(max(point.y, 0), 1))
-                if device.isFocusPointOfInterestSupported {
-                    device.focusPointOfInterest = p
-                    if device.isFocusModeSupported(.autoFocus) { device.focusMode = .autoFocus }
-                }
-                if device.isExposurePointOfInterestSupported {
-                    device.exposurePointOfInterest = p
-                    if device.isExposureModeSupported(.continuousAutoExposure) { device.exposureMode = .continuousAutoExposure }
-                }
-            } catch { self.say("Could not focus camera: \(error.localizedDescription)") }
-        }
-    }
-
-    func setZoom(_ value: CGFloat) {
-        zoom = value
-        queue.async {
-            guard let device = self.device else { return }
-            do {
-                try device.lockForConfiguration()
-                defer { device.unlockForConfiguration() }
-                let factor = min(max(value, 1.0), device.activeFormat.videoMaxZoomFactor)
-                device.videoZoomFactor = factor
-            } catch { self.say("Zoom unavailable: \(error.localizedDescription)") }
-        }
-    }
-
-    var maximumZoom: CGFloat { device?.activeFormat.videoMaxZoomFactor ?? 5.0 }
-
-    func setQuality(_ value: String) {
-        guard !recording else { return }
-        quality = value
-        queue.async { self.applyCaptureSettings() }
-    }
-
-    func setFPS(_ value: Int) {
-        guard !recording else { return }
-        fps = value
-        queue.async { self.applyCaptureSettings() }
-    }
-
-    func toggleFlash() {
-        guard !recording else { return }
-        flash.toggle()
-        queue.async { self.applyCaptureSettings() }
-    }
-
-    func refresh() {
-        DispatchQueue.main.async {
-            self.mics = self.audio.availableInputs ?? []
-            self.mic = self.audio.currentRoute.inputs.first?.portName ?? "none"
-        }
-    }
-
-    func pick(_ port: AVAudioSessionPortDescription) {
-        do {
-            try audio.setPreferredInput(port)
-            AudioRouteBridge.remember(port)
-        } catch { say(error.localizedDescription) }
-        refresh()
-    }
-
-    func toggle() {
-        if output.isRecording { output.stopRecording(); return }
-        guard takes.count < 20 else { return say("CutAI supports up to 20 takes per submission. Finish and submit this batch first.") }
-        guard session.isRunning else { return say("Camera is not ready.") }
-        currentTakeNumber = takes.count + 1
-        let stamp = ISO8601DateFormatter().string(from: Date()).replacingOccurrences(of: ":", with: "-")
-        let url = folder.appendingPathComponent("Take\(currentTakeNumber)_\(stamp).mov")
-        output.connection(with: .video)?.videoRotationAngle = 90
-        output.startRecording(to: url, recordingDelegate: self)
-        recordingStartedAt = Date()
-        elapsedSeconds = 0
-        DispatchQueue.main.async { self.recording = true; self.status = "Recording \(self.quality) · \(self.fps) FPS" }
-        elapsedTimer?.invalidate()
-        elapsedTimer = Timer.scheduledTimer(withTimeInterval: 0.25, repeats: true) { [weak self] _ in
-            guard let self, let start = self.recordingStartedAt else { return }
-            DispatchQueue.main.async { self.elapsedSeconds = Date().timeIntervalSince(start) }
-        }
-    }
-
-    func fileOutput(_ o: AVCaptureFileOutput, didFinishRecordingTo url: URL, from c: [AVCaptureConnection], error: Error?) {
-        elapsedTimer?.invalidate()
-        elapsedTimer = nil
-        recordingStartedAt = nil
-        DispatchQueue.main.async {
-            self.recording = false
-            if let error { self.status = error.localizedDescription }
-            self.elapsedSeconds = 0
-            self.loadTakes()
-        }
-    }
-
-    func stop() {
-        elapsedTimer?.invalidate()
-        queue.async { if self.session.isRunning { self.session.stopRunning() } }
-    }
-
-    private func loadTakes() {
-        let files = (try? FileManager.default.contentsOfDirectory(at: folder, includingPropertiesForKeys: [.fileSizeKey])) ?? []
-        let videos = files.filter { $0.pathExtension == "mov" }.sorted { $0.lastPathComponent < $1.lastPathComponent }
-        var durations: [URL: TimeInterval] = [:]
-        var sizes: [URL: Int64] = [:]
-        for file in videos {
-            let asset = AVURLAsset(url: file)
-            let seconds = CMTimeGetSeconds(asset.duration)
-            durations[file] = seconds.isFinite ? seconds : 0
-            let byteCount = (try? file.resourceValues(forKeys: [.fileSizeKey]).fileSize) ?? 0
-            sizes[file] = Int64(byteCount)
-        }
-        DispatchQueue.main.async {
-            self.takes = videos
-            self.takeDurations = durations
-            self.takeSizes = sizes
-        }
-    }
-
-    var totalDuration: TimeInterval { takeDurations.values.reduce(0, +) }
-
-    func formatted(_ seconds: TimeInterval) -> String {
-        let total = max(0, Int(seconds.rounded()))
-        let minutes = total / 60
-        let remainder = total % 60
-        if minutes > 0 { return "\(minutes) min & \(remainder) sec" }
-        return "\(remainder) sec"
-    }
-
-    func removeTake(_ url: URL) {
-        try? FileManager.default.removeItem(at: url)
-        takes.removeAll { $0 == url }
-        takeDurations.removeValue(forKey: url)
-        takeSizes.removeValue(forKey: url)
-        loadTakes()
-    }
-
-    func say(_ text: String) { DispatchQueue.main.async { self.status = text } }
-
-    @MainActor
-    func upload(to server: URL, autoExport: Bool) async {
-        busy = true
-        defer { busy = false; loadTakes() }
-        do {
-            let files = takes
-            guard !files.isEmpty else { throw Failure("Record at least one take first.") }
-            var ids: [String] = []
-            for (i, file) in files.enumerated() {
-                status = "Uploading take \(i + 1) of \(files.count)…"
-                let id = try await Server.upload(server, file)
-                ids.append(id)
-            }
-            if ids.count == 1 {
-                status = "Starting Auto-Cut…"
-                _ = try await Server.json(server, "api/clip/\(ids[0])/pipeline",
-                                          ["opts": [String: Any](), "auto_export": autoExport])
-                for file in files { try? FileManager.default.removeItem(at: file) }
-                takes.removeAll()
-                status = autoExport ? "Uploaded. Auto-Cut and export started." : "Uploaded. Auto-Cut started (export not requested)."
-            } else {
-                status = "Submitting \(ids.count) takes in your selected order…"
-                let reply = try await Server.json(server, "api/combine", [
-                    "ids": ids, "opts": [String: Any](), "auto_pipeline": true,
-                    "auto_export": autoExport, "delete_takes": false
-                ])
-                guard let job = reply["job"] as? String else {
-                    throw Failure((reply["error"] as? String) ?? "CutAI did not start stitching your takes.")
-                }
-                for file in files { try? FileManager.default.removeItem(at: file) }
-                takes.removeAll()
-                status = "Stitching takes and starting Auto-Cut…"
-                var finished = false
-                for _ in 0..<900 {
-                    let state = try await Server.get(server, "api/job/\(job)")
-                    let jobStatus = state["status"] as? String ?? ""
-                    if jobStatus == "done" { finished = true; break }
-                    if jobStatus == "error" {
-                        throw Failure((state["msg"] as? String) ?? "CutAI could not process the takes.")
-                    }
-                    if let message = state["msg"] as? String, !message.isEmpty { status = message }
-                    try await Task.sleep(nanoseconds: 2_000_000_000)
-                }
-                if !finished { throw Failure("The server is still processing your takes. Check the CutAI queue before submitting again.") }
-                status = autoExport ? "All takes stitched. Auto-Cut and export completed." : "All takes stitched. Auto-Cut completed (no export requested)."
-            }
-        } catch {
-            status = "Submit stopped: \(error.localizedDescription)"
-        }
-    }
-}
-
+/// Camera preview with tap-to-focus and two-finger pinch-to-zoom.
 struct Preview: UIViewRepresentable {
     let session: AVCaptureSession
-    let focus: (CGPoint) -> Void
-    final class View: UIView {
+    let onTap: (CGPoint, CGPoint) -> Void                      // (point in view, point in camera space)
+    let onPinch: (UIGestureRecognizer.State, CGFloat) -> Void  // (state, scale)
+
+    final class PreviewView: UIView {
         override class var layerClass: AnyClass { AVCaptureVideoPreviewLayer.self }
     }
-    func makeUIView(context: Context) -> View {
-        let view = View()
+
+    func makeUIView(context: Context) -> PreviewView {
+        let view = PreviewView()
         let layer = view.layer as! AVCaptureVideoPreviewLayer
         layer.session = session
         layer.videoGravity = .resizeAspectFill
         let tap = UITapGestureRecognizer(target: context.coordinator, action: #selector(Coordinator.tapped(_:)))
         view.addGestureRecognizer(tap)
+        let pinch = UIPinchGestureRecognizer(target: context.coordinator, action: #selector(Coordinator.pinched(_:)))
+        view.addGestureRecognizer(pinch)
         return view
     }
-    func updateUIView(_ view: View, context: Context) {}
-    func makeCoordinator() -> Coordinator { Coordinator(focus: focus) }
+
+    func updateUIView(_ view: PreviewView, context: Context) {
+        context.coordinator.onTap = onTap
+        context.coordinator.onPinch = onPinch
+    }
+
+    func makeCoordinator() -> Coordinator { Coordinator(onTap: onTap, onPinch: onPinch) }
+
     final class Coordinator: NSObject {
-        let focus: (CGPoint) -> Void
-        init(focus: @escaping (CGPoint) -> Void) { self.focus = focus }
+        var onTap: (CGPoint, CGPoint) -> Void
+        var onPinch: (UIGestureRecognizer.State, CGFloat) -> Void
+        init(onTap: @escaping (CGPoint, CGPoint) -> Void,
+             onPinch: @escaping (UIGestureRecognizer.State, CGFloat) -> Void) {
+            self.onTap = onTap
+            self.onPinch = onPinch
+        }
         @objc func tapped(_ gesture: UITapGestureRecognizer) {
             guard let view = gesture.view else { return }
             let point = gesture.location(in: view)
             let layer = view.layer as! AVCaptureVideoPreviewLayer
-            focus(layer.captureDevicePointConverted(fromLayerPoint: point))
+            onTap(point, layer.captureDevicePointConverted(fromLayerPoint: point))
+        }
+        @objc func pinched(_ gesture: UIPinchGestureRecognizer) {
+            onPinch(gesture.state, gesture.scale)
         }
     }
 }
@@ -359,6 +56,7 @@ struct TakeReview: View {
     @Binding var takes: [URL]
     let durations: [URL: TimeInterval]
     let sizes: [URL: Int64]
+    let infos: [URL: String]
     let submit: (Bool) -> Void
     let recordMore: () -> Void
     let delete: (URL) -> Void
@@ -381,6 +79,9 @@ struct TakeReview: View {
                                 Text(file.lastPathComponent).font(.caption).foregroundStyle(.secondary)
                                 Text("\(formatDuration(durations[file] ?? 0)) · \(formatSize(sizes[file] ?? 0)) MB")
                                     .font(.caption).foregroundStyle(.secondary)
+                                if let info = infos[file] {
+                                    Text(info).font(.caption2).foregroundStyle(.secondary)
+                                }
                             }
                             Spacer()
                             Button(role: .destructive) { delete(file) } label: {
@@ -440,71 +141,114 @@ private struct PreviewItem: Identifiable {
     init(_ url: URL) { self.url = url }
 }
 
+
+// MARK: - Small building blocks
+
+/// Capsule with several choices, the selected one in white (like HD | 4K or 30 | 60 | 120).
+private struct PillGroup: View {
+    let labels: [String]
+    let enabled: [Bool]
+    let selected: Int
+    let tap: (Int) -> Void
+
+    var body: some View {
+        HStack(spacing: 2) {
+            ForEach(Array(labels.enumerated()), id: \.offset) { index, label in
+                Button { tap(index) } label: {
+                    Text(label)
+                        .font(.system(size: 12, weight: .bold))
+                        .foregroundColor(index == selected ? Color.black : Color.white)
+                        .frame(minWidth: 28)
+                        .padding(.vertical, 6)
+                        .padding(.horizontal, 8)
+                        .background(index == selected ? Color.white : Color.clear, in: Capsule())
+                        .opacity(enabled[index] ? 1 : 0.35)
+                }
+                .buttonStyle(.plain)
+                .disabled(!enabled[index])
+            }
+        }
+        .padding(3)
+        .background(glassFill, in: Capsule())
+    }
+}
+
+private struct GlassCircleButton: View {
+    let systemName: String
+    var tint: Color = .white
+    let action: () -> Void
+
+    var body: some View {
+        Button(action: action) {
+            Image(systemName: systemName)
+                .font(.system(size: 14, weight: .semibold))
+                .foregroundColor(tint)
+                .frame(width: 38, height: 38)
+                .background(glassFill, in: Circle())
+        }
+        .buttonStyle(.plain)
+    }
+}
+
+/// Four yellow corner brackets shown where you tapped to focus.
+private struct FocusBox: View {
+    var body: some View {
+        RoundedRectangle(cornerRadius: 3)
+            .stroke(cutaiYellow, lineWidth: 1.5)
+            .frame(width: 74, height: 74)
+    }
+}
+
+// MARK: - Recorder screen
+
 struct Recorder: View {
     let server: URL
     @StateObject private var camera = Camera()
     @Environment(\.dismiss) private var dismiss
     @State private var reviewing = false
+    @State private var dialOpen = false
+    @State private var dialHide: DispatchWorkItem?
+    @State private var focusPoint: CGPoint?
+    @State private var focusTick = 0
 
     var body: some View {
         ZStack {
-            Preview(session: camera.session, focus: camera.focus(at:)).ignoresSafeArea()
-            VStack(spacing: 10) {
-                HStack {
-                    Button("Close") { camera.stop(); dismiss() }
-                    Spacer()
-                    Menu("🎙 \(camera.mic)") {
-                        ForEach(camera.mics, id: \.uid) { m in Button(m.portName) { camera.pick(m) } }
-                    }.disabled(camera.recording)
+            Preview(
+                session: camera.session,
+                onTap: { layerPoint, devicePoint in handleTap(layerPoint, devicePoint) },
+                onPinch: { state, scale in handlePinch(state, scale) }
+            )
+            .ignoresSafeArea()
+            .overlay {
+                if let focusPoint {
+                    FocusBox()
+                        .position(x: focusPoint.x, y: focusPoint.y)
+                        .transition(.opacity)
+                        .allowsHitTesting(false)
                 }
-                HStack {
-                    Picker("Quality", selection: Binding(get: { camera.quality }, set: { camera.setQuality($0) })) {
-                        Text("HD").tag("HD")
-                        Text("4K").tag("4K")
-                    }.pickerStyle(.segmented).frame(maxWidth: 135).disabled(camera.recording)
-                    Picker("FPS", selection: Binding(get: { camera.fps }, set: { camera.setFPS($0) })) {
-                        ForEach(camera.supportedFPS, id: \.self) { Text("\($0)").tag($0) }
-                    }.pickerStyle(.segmented).frame(maxWidth: 150).disabled(camera.recording)
-                    Button { camera.toggleFlash() } label: {
-                        Image(systemName: camera.flash ? "bolt.fill" : "bolt.slash")
-                            .foregroundStyle(camera.flash ? .yellow : .white)
-                            .padding(9).background(.black.opacity(0.45), in: Circle())
-                    }.disabled(camera.recording)
-                }
-                HStack(spacing: 8) {
-                    Image(systemName: "plus.magnifyingglass")
-                    Slider(value: Binding(get: { camera.zoom }, set: { camera.setZoom($0) }),
-                           in: 1...max(1.01, min(camera.maximumZoom, 8)))
-                    Text(String(format: "%.1fx", camera.zoom)).monospacedDigit()
-                }
-                .padding(8).background(.black.opacity(0.45), in: RoundedRectangle(cornerRadius: 10))
-                Spacer()
-                if camera.recording {
-                    Text("Recording \(camera.quality) · \(camera.fps) FPS")
-                        .font(.footnote.weight(.semibold))
-                    Text(camera.formatted(camera.elapsedSeconds))
-                        .font(.title3.monospacedDigit().weight(.bold))
-                        .foregroundStyle(.red)
-                } else {
-                    Text(camera.status).font(.footnote).multilineTextAlignment(.center)
-                }
-                Button(camera.recording ? "■ Stop take \(camera.currentTakeNumber)" : "● Record take \(camera.takes.count + 1)") {
-                    camera.toggle()
-                }
-                .font(.title2.bold()).tint(.red).disabled(camera.busy)
-                HStack {
-                    Text("\(camera.takes.count) take(s) recorded [\(camera.formatted(camera.totalDuration))]")
-                        .font(.footnote)
-                    Spacer()
-                    Button("Finish & review") { reviewing = true }
-                        .disabled(camera.recording || camera.takes.isEmpty || camera.busy)
-                }
-                .padding(.top, 4)
             }
-            .padding().buttonStyle(.borderedProminent).foregroundStyle(.white)
+
+            VStack(spacing: 10) {
+                VStack(spacing: 10) {
+                    topBar
+                    if !camera.recording { qualityRow }
+                    formatPill
+                    statusLine
+                }
+                .padding(.horizontal, 16)
+
+                Spacer()
+
+                if camera.macroActive { macroChip }
+                zoomArea
+                bottomBar.padding(.horizontal, 24)
+            }
+            .padding(.bottom, 8)
         }
+        .background(Color.black)
         .fullScreenCover(isPresented: $reviewing) {
             TakeReview(takes: $camera.takes, durations: camera.takeDurations, sizes: camera.takeSizes,
+                       infos: camera.takeInfo,
                        submit: { autoExport in
                            reviewing = false
                            Task { await camera.upload(to: server, autoExport: autoExport) }
@@ -515,5 +259,198 @@ struct Recorder: View {
         .onAppear { camera.start(); UIApplication.shared.isIdleTimerDisabled = true }
         .onDisappear { camera.stop(); UIApplication.shared.isIdleTimerDisabled = false }
         .onReceive(NotificationCenter.default.publisher(for: AVAudioSession.routeChangeNotification)) { _ in camera.refresh() }
+    }
+
+    // MARK: Pieces
+
+    private var topBar: some View {
+        HStack {
+            if camera.recording {
+                Color.clear.frame(width: 38, height: 38)
+                Spacer()
+                HStack(spacing: 6) {
+                    Circle().fill(Color.white).frame(width: 7, height: 7)
+                    Text(camera.clock(camera.elapsedSeconds))
+                        .font(.system(size: 14, weight: .bold).monospacedDigit())
+                        .foregroundColor(.white)
+                }
+                .padding(.horizontal, 14).padding(.vertical, 7)
+                .background(Color(red: 0.86, green: 0.0, blue: 0.0), in: Capsule())
+                Spacer()
+            } else {
+                GlassCircleButton(systemName: "xmark") { camera.stop(); dismiss() }
+                Spacer()
+                micMenu
+                Spacer()
+            }
+            GlassCircleButton(systemName: camera.flash ? "bolt.fill" : "bolt.slash",
+                              tint: camera.flash ? cutaiYellow : Color.white) { camera.toggleFlash() }
+        }
+    }
+
+    private var micMenu: some View {
+        Menu {
+            ForEach(camera.mics, id: \.uid) { m in Button(m.portName) { camera.pick(m) } }
+        } label: {
+            HStack(spacing: 6) {
+                Image(systemName: "mic").font(.system(size: 11, weight: .semibold))
+                Text(camera.mic.replacingOccurrences(of: "iPhone Microphone", with: "iPhone Mic"))
+                    .font(.system(size: 12, weight: .semibold)).lineLimit(1)
+                Image(systemName: "chevron.down").font(.system(size: 9, weight: .bold))
+            }
+            .foregroundColor(.white)
+            .padding(.horizontal, 12).padding(.vertical, 9)
+            .background(glassFill, in: Capsule())
+        }
+    }
+
+    private var qualityRow: some View {
+        let rates = [30, 60, 120]
+        return HStack(spacing: 8) {
+            PillGroup(labels: ["HD", "4K"], enabled: [true, true],
+                      selected: camera.quality == "4K" ? 1 : 0) { camera.setQuality($0 == 1 ? "4K" : "HD") }
+            PillGroup(labels: rates.map { String($0) },
+                      enabled: rates.map { camera.supportedFPS.contains($0) },
+                      selected: rates.firstIndex(of: camera.fps) ?? 0) { camera.setFPS(rates[$0]) }
+        }
+    }
+
+    @ViewBuilder private var formatPill: some View {
+        if !camera.formatLine.isEmpty {
+            HStack(spacing: 6) {
+                Image(systemName: "checkmark.circle").font(.system(size: 11, weight: .semibold)).foregroundColor(.green)
+                Text(camera.formatLine).font(.system(size: 11, weight: .bold)).foregroundColor(.white)
+            }
+            .padding(.horizontal, 12).padding(.vertical, 6)
+            .background(glassFill, in: Capsule())
+        }
+    }
+
+    @ViewBuilder private var statusLine: some View {
+        if !camera.recording && !camera.status.isEmpty {
+            Text(camera.status)
+                .font(.system(size: 12, weight: .semibold))
+                .foregroundColor(.white)
+                .multilineTextAlignment(.center)
+                .padding(.horizontal, 12).padding(.vertical, 6)
+                .background(glassFill, in: RoundedRectangle(cornerRadius: 14))
+        }
+    }
+
+    private var macroChip: some View {
+        HStack(spacing: 5) {
+            Image(systemName: "camera.macro").font(.system(size: 10, weight: .bold))
+            Text("Auto macro").font(.system(size: 11, weight: .bold))
+        }
+        .foregroundColor(cutaiYellow)
+        .padding(.horizontal, 10).padding(.vertical, 5)
+        .background(glassFill, in: Capsule())
+    }
+
+    /// Lens buttons normally; the dial slides in over them while zooming.
+    private var zoomArea: some View {
+        ZStack(alignment: .bottom) {
+            LensStrip(camera: camera, openDial: openDial)
+                .opacity(dialOpen ? 0 : 1)
+            ZoomDial(camera: camera, onInteract: scheduleDialHide)
+                .opacity(dialOpen ? 1 : 0)
+                .allowsHitTesting(dialOpen)
+        }
+        .frame(height: 114, alignment: .bottom)
+    }
+
+    private var bottomBar: some View {
+        HStack {
+            takesButton.frame(width: 72)
+            Spacer()
+            recordButton
+            Spacer()
+            reviewButton.frame(width: 72)
+        }
+    }
+
+    private var recordButton: some View {
+        Button { camera.toggle() } label: {
+            ZStack {
+                Circle().stroke(Color.white, lineWidth: 4).frame(width: 74, height: 74)
+                RoundedRectangle(cornerRadius: camera.recording ? 7 : 31)
+                    .fill(Color(red: 1.0, green: 0.23, blue: 0.19))
+                    .frame(width: camera.recording ? 30 : 62, height: camera.recording ? 30 : 62)
+            }
+            .animation(.easeInOut(duration: 0.18), value: camera.recording)
+        }
+        .buttonStyle(.plain)
+        .disabled(camera.busy)
+    }
+
+    private var takesButton: some View {
+        let count = camera.takes.count
+        return Button { reviewing = true } label: {
+            VStack(spacing: 4) {
+                ZStack {
+                    if let image = camera.thumbnail {
+                        Image(uiImage: image).resizable().scaledToFill()
+                    } else {
+                        Color.black.opacity(0.4)
+                        Image(systemName: "film").foregroundColor(Color.white.opacity(0.7))
+                    }
+                }
+                .frame(width: 48, height: 48)
+                .clipShape(RoundedRectangle(cornerRadius: 10))
+                .overlay(RoundedRectangle(cornerRadius: 10).stroke(Color.white, lineWidth: 1.5))
+                Text("\(count) take\(count == 1 ? "" : "s")")
+                    .font(.system(size: 10, weight: .semibold)).foregroundColor(.white)
+            }
+        }
+        .buttonStyle(.plain)
+        .disabled(camera.recording || count == 0 || camera.busy)
+    }
+
+    private var reviewButton: some View {
+        let off = camera.recording || camera.takes.isEmpty || camera.busy
+        return Button { reviewing = true } label: {
+            VStack(spacing: 4) {
+                Image(systemName: "checkmark")
+                    .font(.system(size: 18, weight: .bold))
+                    .foregroundColor(.black)
+                    .frame(width: 48, height: 48)
+                    .background(Color.white.opacity(off ? 0.5 : 1), in: Circle())
+                Text("Review").font(.system(size: 10, weight: .semibold)).foregroundColor(.white)
+            }
+        }
+        .buttonStyle(.plain)
+        .disabled(off)
+    }
+
+    // MARK: Actions
+
+    private func handleTap(_ layerPoint: CGPoint, _ devicePoint: CGPoint) {
+        camera.focus(at: devicePoint)
+        withAnimation(.easeOut(duration: 0.12)) { focusPoint = layerPoint }
+        focusTick += 1
+        let tick = focusTick
+        DispatchQueue.main.asyncAfter(deadline: .now() + 1.3) {
+            if focusTick == tick { withAnimation(.easeOut(duration: 0.25)) { focusPoint = nil } }
+        }
+    }
+
+    private func handlePinch(_ state: UIGestureRecognizer.State, _ scale: CGFloat) {
+        camera.pinch(state, scale)
+        if state == .began || state == .changed || state == .ended {
+            if !dialOpen { withAnimation(.easeOut(duration: 0.15)) { dialOpen = true } }
+            scheduleDialHide()
+        }
+    }
+
+    private func openDial() {
+        if !dialOpen { withAnimation(.easeOut(duration: 0.15)) { dialOpen = true } }
+        scheduleDialHide()
+    }
+
+    private func scheduleDialHide() {
+        dialHide?.cancel()
+        let item = DispatchWorkItem { withAnimation(.easeOut(duration: 0.2)) { dialOpen = false } }
+        dialHide = item
+        DispatchQueue.main.asyncAfter(deadline: .now() + 2.5, execute: item)
     }
 }
