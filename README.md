@@ -1,4 +1,5 @@
-# CutAI iOS
+# CutAI iOS 1.1.0
+
 
 This repository builds an unsigned iOS IPA with GitHub Actions. On Windows, use the separate `deploy.sh` script supplied alongside this project.
 

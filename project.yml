@@ -7,6 +7,10 @@ targets:
     platform: iOS
     deploymentTarget: "17.0"
     sources: [Sources]
+    settings:
+      base:
+        MARKETING_VERSION: "1.1.0"
+        CURRENT_PROJECT_VERSION: "1"
     info:
       path: Info.plist
       properties:
