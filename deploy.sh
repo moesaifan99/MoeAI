@@ -1,4 +1,3 @@
-
 #!/usr/bin/env bash
 set -Eeuo pipefail
 
@@ -274,6 +273,20 @@ mv -f "$IPA" "$FINAL_IPA"
 info "IPA ready: $FINAL_IPA"
 
 printf '\nThe IPA is unsigned. Open it in Sideloadly, select your iPhone, and install.\n'
+
+# Open the new IPA in Sideloadly (you still press Start).
+SIDELOADLY=""
+if [[ -n "${LOCALAPPDATA:-}" ]]; then
+  SIDELOADLY="$(cygpath -u "$LOCALAPPDATA")/Sideloadly/sideloadly.exe"
+fi
+
+if [[ -n "$SIDELOADLY" && -x "$SIDELOADLY" ]]; then
+  info "Opening $IPA_NAME in Sideloadly. Press Start to install."
+  "$SIDELOADLY" "$(cygpath -w "$FINAL_IPA")" >/dev/null 2>&1 &
+  disown || true
+else
+  info "Sideloadly not found, open $IPA_NAME manually from dist."
+fi
 
 # Open the output folder in Windows Explorer.
 if command -v explorer.exe >/dev/null 2>&1; then

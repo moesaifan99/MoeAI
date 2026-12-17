@@ -15,6 +15,8 @@ final class Camera: NSObject, ObservableObject, AVCaptureFileOutputRecordingDele
     private var wideFactor: CGFloat = 1.0      // videoZoomFactor that equals the "1x" main lens
     private var zoomTarget: CGFloat = 1.0      // zoom in "1x" units
     private var codecName = "HEVC"
+    private var requestedFocusPoint = CGPoint(x: 0.5, y: 0.5)
+    private var lastPrimaryConstituentID: String?
 
     // Owned by the main thread.
     private var recordingStartedAt: Date?
@@ -382,12 +384,15 @@ final class Camera: NSObject, ObservableObject, AVCaptureFileOutputRecordingDele
 
     /// Continuous autofocus across the whole frame, including very close range.
     private func configureFocus(_ dev: AVCaptureDevice) {
+        // Never constrain the lens to far focus: that breaks close-up and macro work.
         if dev.isAutoFocusRangeRestrictionSupported { dev.autoFocusRangeRestriction = .none }
-        if dev.isFocusPointOfInterestSupported { dev.focusPointOfInterest = CGPoint(x: 0.5, y: 0.5) }
+        if dev.isFocusPointOfInterestSupported { dev.focusPointOfInterest = requestedFocusPoint }
         if dev.isFocusModeSupported(.continuousAutoFocus) { dev.focusMode = .continuousAutoFocus }
-        if dev.isExposurePointOfInterestSupported { dev.exposurePointOfInterest = CGPoint(x: 0.5, y: 0.5) }
+        if dev.isSmoothAutoFocusSupported { dev.isSmoothAutoFocusEnabled = true }
+        if dev.isExposurePointOfInterestSupported { dev.exposurePointOfInterest = requestedFocusPoint }
         if dev.isExposureModeSupported(.continuousAutoExposure) { dev.exposureMode = .continuousAutoExposure }
-        dev.isSubjectAreaChangeMonitoringEnabled = false
+        // The observer installed below only fires when subject-area monitoring is enabled.
+        dev.isSubjectAreaChangeMonitoringEnabled = true
     }
 
     /// Tap to focus. Stays in continuous autofocus (never locks), centered on the tapped point.
@@ -398,8 +403,10 @@ final class Camera: NSObject, ObservableObject, AVCaptureFileOutputRecordingDele
                 try dev.lockForConfiguration()
                 defer { dev.unlockForConfiguration() }
                 let p = CGPoint(x: min(max(point.x, 0), 1), y: min(max(point.y, 0), 1))
+                self.requestedFocusPoint = p
                 if dev.isFocusPointOfInterestSupported { dev.focusPointOfInterest = p }
                 if dev.isFocusModeSupported(.continuousAutoFocus) { dev.focusMode = .continuousAutoFocus }
+                if dev.isSmoothAutoFocusSupported { dev.isSmoothAutoFocusEnabled = true }
                 if dev.isExposurePointOfInterestSupported { dev.exposurePointOfInterest = p }
                 if dev.isExposureModeSupported(.continuousAutoExposure) { dev.exposureMode = .continuousAutoExposure }
                 dev.isSubjectAreaChangeMonitoringEnabled = true
@@ -414,6 +421,7 @@ final class Camera: NSObject, ObservableObject, AVCaptureFileOutputRecordingDele
             do {
                 try dev.lockForConfiguration()
                 defer { dev.unlockForConfiguration() }
+                self.requestedFocusPoint = CGPoint(x: 0.5, y: 0.5)
                 self.configureFocus(dev)
             } catch { }
         }
@@ -436,6 +444,11 @@ final class Camera: NSObject, ObservableObject, AVCaptureFileOutputRecordingDele
                 if dev.isRampingVideoZoom { dev.cancelVideoZoomRamp() }
                 if ramp { dev.ramp(toVideoZoomFactor: factor, withRate: 5.0) }
                 else { dev.videoZoomFactor = factor }
+                // Zoom/lens transitions can leave a virtual camera briefly soft. Re-arm
+                // continuous AF at the last selected focus point after every zoom change.
+                if dev.isFocusPointOfInterestSupported { dev.focusPointOfInterest = self.requestedFocusPoint }
+                if dev.isFocusModeSupported(.continuousAutoFocus) { dev.focusMode = .continuousAutoFocus }
+                if dev.isSmoothAutoFocusSupported { dev.isSmoothAutoFocusEnabled = true }
             } catch { self.say("Zoom unavailable: \(error.localizedDescription)") }
         }
     }
@@ -465,12 +478,26 @@ final class Camera: NSObject, ObservableObject, AVCaptureFileOutputRecordingDele
     }
 
     private func poll() {
-        guard let dev = device else { return }
-        var macro = false
-        if dev.isVirtualDevice, let primary = dev.activePrimaryConstituent {
-            macro = primary.deviceType == .builtInUltraWideCamera && zoom >= 0.98
+        let displayedZoom = zoom
+        queue.async {
+            guard let dev = self.device else { return }
+            var macro = false
+            if dev.isVirtualDevice, let primary = dev.activePrimaryConstituent {
+                macro = primary.deviceType == .builtInUltraWideCamera && displayedZoom >= 0.98
+                // A virtual camera can change physical lenses without changing its input.
+                // Reconfigure AF when that happens so the newly active lens starts focusing.
+                if self.lastPrimaryConstituentID != primary.uniqueID {
+                    self.lastPrimaryConstituentID = primary.uniqueID
+                    if (try? dev.lockForConfiguration()) != nil {
+                        self.configureFocus(dev)
+                        dev.unlockForConfiguration()
+                    }
+                }
+            }
+            DispatchQueue.main.async {
+                if macro != self.macroActive { self.macroActive = macro }
+            }
         }
-        if macro != macroActive { macroActive = macro }
     }
 
     // MARK: - UI actions
