@@ -112,7 +112,7 @@ final class Camera: NSObject, ObservableObject, AVCaptureFileOutputRecordingDele
             }
             if device.hasTorch {
                 if flash { try device.setTorchModeOn(level: 1.0) }
-                else { try device.setTorchMode(.off) }
+                else if device.isTorchModeSupported(.off) { device.torchMode = .off }
             }
         } catch {
             say("Camera setting unavailable: \(error.localizedDescription)")
