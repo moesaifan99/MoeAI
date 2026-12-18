@@ -135,7 +135,7 @@ struct LensStrip: View {
             ForEach(Array(camera.stops.enumerated()), id: \.offset) { index, stop in
                 let isActive = index == active
                 Button {
-                    if isActive { openDial() } else { camera.setZoom(stop, ramp: true) }
+                    if isActive { openDial() } else { camera.setZoom(stop) }
                 } label: {
                     Text(isActive ? zoomText(camera.zoom) : stopText(stop))
                         .font(.system(size: isActive ? 14 : 13, weight: .bold))

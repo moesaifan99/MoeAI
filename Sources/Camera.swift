@@ -20,8 +20,7 @@ final class Camera: NSObject, ObservableObject, AVCaptureFileOutputRecordingDele
     private var smoothFocusQ = Camera.savedSmoothFocus   // queue's copy of the Smooth focus switch
     private var zoomApplyScheduled = false     // bursts of zoom changes become one hardware write
     private var zoomWantsRamp = false
-    private var macroShown = false             // debounced "macro lens active" state
-    private var macroVotes = 0
+    private var lastLens: AVCaptureDevice.DeviceType?   // to notice a lens change after a zoom change
     private var appliedQuality = ""            // last quality / fps pushed to the hardware
     private var appliedFPS = 0
     private let wantedLock = NSLock()          // newest quality / fps asked for (any thread)
@@ -51,7 +50,6 @@ final class Camera: NSObject, ObservableObject, AVCaptureFileOutputRecordingDele
     @Published var minZoom: CGFloat = 1.0
     @Published var maxZoom: CGFloat = 5.0
     @Published var stops: [CGFloat] = [1.0]
-    @Published var macroActive = false
     @Published var formatLine = ""
     @Published var focusInfo = ""                 // live lens / autofocus / exposure diagnostics
     @Published var smoothFocus = Camera.savedSmoothFocus   // slow, calm focus pulls (video style)
@@ -66,9 +64,9 @@ final class Camera: NSObject, ObservableObject, AVCaptureFileOutputRecordingDele
     /// Points of finger travel on the zoom dial for one doubling of zoom.
     static let dialPointsPerOctave: CGFloat = 109
 
-    static let smoothFocusKey = "moeaiSmoothFocus"
+    static let smoothFocusKey = "moeaiSmoothFocus2"
     private static var savedSmoothFocus: Bool {
-        (UserDefaults.standard.object(forKey: smoothFocusKey) as? Bool) ?? true
+        (UserDefaults.standard.object(forKey: smoothFocusKey) as? Bool) ?? false   // off: snappy, no slow glide
     }
 
     private let folder = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0]
@@ -324,7 +322,10 @@ final class Camera: NSObject, ObservableObject, AVCaptureFileOutputRecordingDele
 
             // Let iOS pick the lens by zoom, light and focus distance (this is what enables macro).
             if dev.isVirtualDevice {
-                dev.setPrimaryConstituentDeviceSwitchingBehavior(.auto, restrictedSwitchingBehaviorConditions: [])
+                // .auto let iOS swap lenses by itself (focus distance, light): each swap froze and blurred the
+                // picture for a moment. Restricted to zoom changes, the lens only changes when YOU change the
+                // zoom (lens buttons, pinch, Macro button) and never on its own.
+                dev.setPrimaryConstituentDeviceSwitchingBehavior(.restricted, restrictedSwitchingBehaviorConditions: [.videoZoomChanged])
             }
 
             // Zoom geometry. On multi-lens cameras videoZoomFactor 1.0 is the ultra-wide lens,
@@ -578,29 +579,41 @@ final class Camera: NSObject, ObservableObject, AVCaptureFileOutputRecordingDele
     }
 
     private func poll() {
-        let displayedZoom = zoom
         let wantInfo = showFocusInfo
         queue.async {
             guard let dev = self.device else { return }
-            var desired = false
-            if dev.isVirtualDevice, let primary = dev.activePrimaryConstituent {
-                desired = primary.deviceType == .builtInUltraWideCamera && displayedZoom >= 0.98
-            }
-            // iOS can flip between the main and ultra-wide lens at the edge of macro range. Only report a
-            // change once it has held for two checks, so the Auto macro chip does not flicker.
-            var changedTo: Bool?
-            if desired == self.macroShown {
-                self.macroVotes = 0
-            } else {
-                self.macroVotes += 1
-                if self.macroVotes >= 2 { self.macroShown = desired; self.macroVotes = 0; changedTo = desired }
+            // After a lens change (you changed zoom across a lens boundary) the new lens can keep the old
+            // lens's focus. Do one fresh focus on the new lens so it is sharp right away.
+            let lens = dev.isVirtualDevice ? dev.activePrimaryConstituent?.deviceType : dev.deviceType
+            if let lens, lens != self.lastLens {
+                let first = self.lastLens == nil
+                self.lastLens = lens
+                if !first { self.kickFocus() }
             }
             let info = wantInfo ? self.focusDescription(dev) : ""
             DispatchQueue.main.async {
-                if let changedTo, changedTo != self.macroActive { self.macroActive = changedTo }
                 if wantInfo, info != self.focusInfo { self.focusInfo = info }
             }
         }
+    }
+
+    /// One decisive autofocus, then straight back to continuous autofocus. Runs on `queue`.
+    private func kickFocus() {
+        guard let dev = device, (try? dev.lockForConfiguration()) != nil else { return }
+        if dev.isFocusModeSupported(.autoFocus) { dev.focusMode = .autoFocus }
+        dev.unlockForConfiguration()
+        queue.asyncAfter(deadline: .now() + 0.3) { [weak self] in
+            guard let self, let dev = self.device, (try? dev.lockForConfiguration()) != nil else { return }
+            self.configureFocus(dev)
+            dev.unlockForConfiguration()
+        }
+    }
+
+    /// Macro on = the ultra-wide lens at 0.5x (full sensor, no crop, focuses from about 2 cm).
+    /// Macro off = back to the main lens at 1x. It only ever changes when you tap the button.
+    func toggleMacro() {
+        guard minZoom < 0.99 else { return }
+        setZoom(zoom < 0.98 ? 1.0 : minZoom)
     }
 
     // MARK: - UI actions

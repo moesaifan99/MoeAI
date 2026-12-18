@@ -9,8 +9,8 @@ targets:
     sources: [Sources]
     settings:
       base:
-        MARKETING_VERSION: "1.6.0"
-        CURRENT_PROJECT_VERSION: "1"
+        MARKETING_VERSION: "1.7.0"
+        CURRENT_PROJECT_VERSION: "7"
         PRODUCT_NAME: MoeAI
         # Kept on purpose: the bundle ID of the app that is already installed. Changing it would make
         # Sideloadly install a second app next to the old one instead of updating it.
@@ -20,6 +20,9 @@ targets:
       path: Info.plist
       properties:
         CFBundleDisplayName: MoeAI
+        # XcodeGen's own default for these is a fixed "1.0" / "1", which is why 1.6.0 showed v1.0.
+        CFBundleShortVersionString: "$(MARKETING_VERSION)"
+        CFBundleVersion: "$(CURRENT_PROJECT_VERSION)"
         NSMicrophoneUsageDescription: Records a test clip from the mic you pick.
         NSCameraUsageDescription: Records your takes.
         NSPhotoLibraryAddUsageDescription: Saves finished videos.

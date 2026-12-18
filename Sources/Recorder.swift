@@ -244,10 +244,7 @@ struct Recorder: View {
 
                 Spacer()
 
-                macroChip
-                    .opacity(camera.macroActive ? 1 : 0)
-                    .animation(.easeInOut(duration: 0.2), value: camera.macroActive)
-                    .allowsHitTesting(false)
+                macroButton
                 zoomArea
                 bottomBar.padding(.horizontal, 24)
             }
@@ -369,14 +366,22 @@ struct Recorder: View {
         }
     }
 
-    private var macroChip: some View {
-        HStack(spacing: 5) {
-            Image(systemName: "camera.macro").font(.system(size: 10, weight: .bold))
-            Text("Auto macro").font(.system(size: 11, weight: .bold))
+    /// Manual macro switch: one tap to the ultra-wide lens (close-ups), one tap back to the main lens.
+    @ViewBuilder private var macroButton: some View {
+        if camera.minZoom < 0.99 {
+            let on = camera.zoom < 0.98
+            Button { camera.toggleMacro() } label: {
+                HStack(spacing: 5) {
+                    Image(systemName: "camera.macro").font(.system(size: 11, weight: .bold))
+                    Text(on ? "Macro ON" : "Macro").font(.system(size: 12, weight: .bold))
+                }
+                .foregroundColor(on ? cutaiYellow : Color.white)
+                .padding(.horizontal, 14).padding(.vertical, 8)
+                .background(glassFill, in: Capsule())
+                .contentShape(Capsule())
+            }
+            .buttonStyle(.plain)
         }
-        .foregroundColor(cutaiYellow)
-        .padding(.horizontal, 10).padding(.vertical, 5)
-        .background(glassFill, in: Capsule())
     }
 
     /// Lens buttons normally; the dial slides in over them while zooming.
