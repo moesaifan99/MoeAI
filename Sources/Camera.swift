@@ -426,8 +426,6 @@ final class Camera: NSObject, ObservableObject, AVCaptureFileOutputRecordingDele
 
     /// Keeps moving subjects and a moving camera crisp. Call with the device locked for configuration.
     private func configureClarity(_ dev: AVCaptureDevice, fps: Int) {
-        // Low-light boost silently lowers the frame rate, which smears motion.
-        if dev.isLowLightBoostSupported { dev.automaticallyEnablesLowLightBoostWhenAvailable = false }
         // Limit the shutter to 1/(2 x fps) (never slower than 1/60 s). Short exposures freeze motion;
         // iOS raises the ISO instead of using a long, smeary exposure.
         let format = dev.activeFormat
@@ -521,8 +519,11 @@ final class Camera: NSObject, ObservableObject, AVCaptureFileOutputRecordingDele
         var af = "no AF"
         if dev.activeFormat.autoFocusSystem == .phaseDetection { af = "phase AF" }
         else if dev.activeFormat.autoFocusSystem == .contrastDetection { af = "contrast AF" }
-        let minFocus = active.minimumFocusDistance
-        let near = minFocus > 0 ? "closest \(minFocus) mm" : "closest ?"
+        var near = "closest ?"
+        if active.responds(to: NSSelectorFromString("minimumFocusDistance")),
+           let minFocus = active.value(forKey: "minimumFocusDistance") as? Int, minFocus > 0 {
+            near = "closest \(minFocus) mm"
+        }
         let position = String(format: "%.2f", Double(dev.lensPosition))
         return "\(lens) · \(af) · \(near) · lens \(position)" + (dev.isAdjustingFocus ? " · focusing" : "")
     }

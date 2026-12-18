@@ -246,7 +246,12 @@ info "Watching GitHub Actions build run $RUN_ID"
 gh run watch "$RUN_ID" \
   --repo "$REPO_SLUG" \
   --exit-status \
-  || fail "GitHub Actions build failed."
+  || {
+    info "Build failed. Compiler errors from the log:"
+    gh run view "$RUN_ID" --repo "$REPO_SLUG" --log-failed 2>/dev/null \
+      | tr -d '\r' | grep -E 'error:|\.swift:[0-9]+' | sed -E 's/^[^[:space:]]+[[:space:]]+[^[:space:]]+[[:space:]]+[0-9T:.-]+Z //' | sort -u | head -30 || true
+    fail "GitHub Actions build failed."
+  }
 
 # Download artifact without deleting previous IPA versions.
 DIST="$REPO/dist"
@@ -319,11 +324,13 @@ if [[ -n "$SIDELOADLY" ]]; then
   "$SIDELOADLY" "$(cygpath -w "$FINAL_IPA")" >/dev/null 2>&1 &
   disown || true
 
-  # PowerShell UI Automation script: waits for the Sideloadly window, then invokes "Start".
+  # PowerShell UI Automation script: waits for the Sideloadly window, waits for the iPhone to appear
+  # in the iDevice box with "@Wi-Fi" at the end, then invokes "Start".
   START_PS1="$DOWNLOAD_TMP/sideloadly-start.ps1"
   cat > "$START_PS1" <<'POWERSHELL'
 param(
-    [int]$TimeoutSeconds = 90,
+    [int]$DeviceTimeoutSeconds = 300,
+    [int]$ButtonTimeoutSeconds = 30,
     [int]$SettleSeconds = 3
 )
 
@@ -331,17 +338,50 @@ $ErrorActionPreference = "Stop"
 Add-Type -AssemblyName UIAutomationClient
 Add-Type -AssemblyName UIAutomationTypes
 
-function Find-StartButton {
+function Get-SideloadlyWindow {
     $process = Get-Process sideloadly -ErrorAction SilentlyContinue |
         Where-Object { $_.MainWindowHandle -ne 0 } |
         Select-Object -First 1
 
     if (-not $process) { return $null }
 
-    $window = [System.Windows.Automation.AutomationElement]::FromHandle(
+    return [System.Windows.Automation.AutomationElement]::FromHandle(
         $process.MainWindowHandle
     )
+}
 
+# Returns the iDevice text (for example "Moe (18.7.8) 0000... @Wi-Fi") once it ends with @Wi-Fi.
+function Find-WifiDevice($window) {
+    $all = $window.FindAll(
+        [System.Windows.Automation.TreeScope]::Descendants,
+        [System.Windows.Automation.Condition]::TrueCondition
+    )
+
+    foreach ($element in $all) {
+        $texts = @()
+        try { $texts += $element.Current.Name } catch { }
+
+        try {
+            $type = $element.Current.ControlType
+            if ($type -eq [System.Windows.Automation.ControlType]::ComboBox -or
+                $type -eq [System.Windows.Automation.ControlType]::Edit) {
+                $valuePattern = $null
+                if ($element.TryGetCurrentPattern(
+                        [System.Windows.Automation.ValuePattern]::Pattern,
+                        [ref]$valuePattern)) {
+                    $texts += $valuePattern.Current.Value
+                }
+            }
+        } catch { }
+
+        foreach ($text in $texts) {
+            if ($text -and $text -match '@\s*Wi-?Fi\s*$') { return $text }
+        }
+    }
+    return $null
+}
+
+function Find-StartButton($window) {
     $condition = New-Object System.Windows.Automation.AndCondition(
         (New-Object System.Windows.Automation.PropertyCondition(
             [System.Windows.Automation.AutomationElement]::ControlTypeProperty,
@@ -359,12 +399,45 @@ function Find-StartButton {
     )
 }
 
-# Wait until Sideloadly has a window with an enabled Start button.
-$deadline = (Get-Date).AddSeconds($TimeoutSeconds)
-$button = $null
+# 1. Wait for the iPhone to show up over Wi-Fi (can take a while; give up after 5 minutes).
+$started = Get-Date
+$deadline = $started.AddSeconds($DeviceTimeoutSeconds)
+$device = $null
+$lastNote = $started
 
 while ((Get-Date) -lt $deadline) {
-    try { $button = Find-StartButton } catch { $button = $null }
+    try {
+        $window = Get-SideloadlyWindow
+        if ($window) { $device = Find-WifiDevice $window }
+    } catch { $device = $null }
+
+    if ($device) { break }
+
+    if (((Get-Date) - $lastNote).TotalSeconds -ge 15) {
+        $waited = [int]((Get-Date) - $started).TotalSeconds
+        Write-Host "Waiting for your iPhone to appear over Wi-Fi in Sideloadly... ${waited}s"
+        $lastNote = Get-Date
+    }
+    Start-Sleep -Seconds 2
+}
+
+if (-not $device) {
+    Write-Host "Your iPhone did not appear as '@Wi-Fi' in Sideloadly within $DeviceTimeoutSeconds seconds."
+    exit 2
+}
+
+Write-Host "Device ready: $device"
+Start-Sleep -Seconds $SettleSeconds
+
+# 2. Wait for an enabled Start button, then press it.
+$buttonDeadline = (Get-Date).AddSeconds($ButtonTimeoutSeconds)
+$button = $null
+
+while ((Get-Date) -lt $buttonDeadline) {
+    try {
+        $window = Get-SideloadlyWindow
+        if ($window) { $button = Find-StartButton $window }
+    } catch { $button = $null }
     if ($button -and $button.Current.IsEnabled) { break }
     $button = $null
     Start-Sleep -Milliseconds 500
@@ -374,13 +447,6 @@ if (-not $button) {
     Write-Host "Start button not found."
     exit 1
 }
-
-# Give Sideloadly a moment to finish loading the IPA, then look the button up again.
-Start-Sleep -Seconds $SettleSeconds
-try {
-    $fresh = Find-StartButton
-    if ($fresh) { $button = $fresh }
-} catch { }
 
 $pattern = $null
 
@@ -397,11 +463,15 @@ if ($button.TryGetCurrentPattern(
 }
 POWERSHELL
 
-  info "Waiting for Sideloadly, then pressing Start..."
+  info "Waiting for Sideloadly to see your iPhone over Wi-Fi (up to 5 minutes), then pressing Start..."
   if powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass \
        -File "$(cygpath -w "$START_PS1")"; then
     info "Sideloadly is installing. Enter your Apple ID password or 2FA code there if it asks."
   else
+    PS_RC=$?
+    if [[ "$PS_RC" -eq 2 ]]; then
+      fail "Sideloadly never showed your iPhone as @Wi-Fi within 5 minutes. Check the phone is unlocked and on the same Wi-Fi, then press Start yourself."
+    fi
     info "Could not press Start automatically. Press Start in Sideloadly yourself."
   fi
 else
