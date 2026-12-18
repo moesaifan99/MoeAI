@@ -34,12 +34,6 @@ final class Camera: NSObject, ObservableObject, AVCaptureFileOutputRecordingDele
     // 1.8.0: flash + color steadiness (all owned by `queue`).
     private var assistTimer: DispatchSourceTimer?
     private var flashQ = false                       // queue's copy of `flash`
-    private var steadyColorQ = Camera.savedSteadyColor
-    private var nearSmooth = 0.0                     // 0 = subject far, 1 = subject very close (smoothed)
-    private var appliedTorch: Float = -1
-    private var ambientGains: AVCaptureDevice.WhiteBalanceGains?   // auto white balance seen just before the flash came on
-    private var torchGains: AVCaptureDevice.WhiteBalanceGains?     // white balance that matches the flash's own light
-    private var appliedGains: AVCaptureDevice.WhiteBalanceGains?
 
     // Owned by the main thread.
     private var recordingStartedAt: Date?
@@ -68,7 +62,6 @@ final class Camera: NSObject, ObservableObject, AVCaptureFileOutputRecordingDele
     @Published var focusInfo = ""                 // live lens / autofocus / exposure diagnostics
     @Published var smoothFocus = Camera.savedSmoothFocus   // slow, calm focus pulls (video style)
     @Published var showFocusInfo = false          // tap the format pill to show it
-    @Published var steadyColor = Camera.savedSteadyColor   // keeps colors and brightness steady when the flash is on
     @Published var thumbnail: UIImage?
     @Published var elapsedSeconds: TimeInterval = 0
     @Published var takeDurations: [URL: TimeInterval] = [:]
@@ -86,11 +79,6 @@ final class Camera: NSObject, ObservableObject, AVCaptureFileOutputRecordingDele
     static let smoothFocusKey = "moeaiSmoothFocus2"
     private static var savedSmoothFocus: Bool {
         (UserDefaults.standard.object(forKey: smoothFocusKey) as? Bool) ?? false   // off: snappy, no slow glide
-    }
-
-    static let steadyColorKey = "moeaiSteadyColor"
-    private static var savedSteadyColor: Bool {
-        (UserDefaults.standard.object(forKey: steadyColorKey) as? Bool) ?? true
     }
 
     private let folder = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0]
@@ -168,6 +156,8 @@ final class Camera: NSObject, ObservableObject, AVCaptureFileOutputRecordingDele
                 self.kickFocus(after: 0.4)
             } else {
                 guard !self.output.isRecording else { return }
+                self.flashQ = false
+                DispatchQueue.main.async { self.flash = false }
                 if let dev = self.device, dev.hasTorch, (try? dev.lockForConfiguration()) != nil {
                     if dev.isTorchModeSupported(.off) { dev.torchMode = .off }
                     dev.unlockForConfiguration()
@@ -205,6 +195,8 @@ final class Camera: NSObject, ObservableObject, AVCaptureFileOutputRecordingDele
         queue.async {
             self.assistTimer?.cancel()
             self.assistTimer = nil
+            self.flashQ = false
+            DispatchQueue.main.async { self.flash = false }
             if let dev = self.device, dev.hasTorch, (try? dev.lockForConfiguration()) != nil {
                 if dev.isTorchModeSupported(.off) { dev.torchMode = .off }
                 dev.unlockForConfiguration()
@@ -500,98 +492,55 @@ final class Camera: NSObject, ObservableObject, AVCaptureFileOutputRecordingDele
         }
     }
 
-    /// Torch + exposure + white balance for the flash. Without the flash this puts everything back to automatic.
-    /// With the flash on, `assistTick` keeps adjusting the torch level and the colors many times a second.
+    /// Simple, predictable continuous torch. Flash never locks or manually blends white balance:
+    /// the camera's continuous auto white balance remains in charge while the torch is on.
     private func applyTorch() {
         guard let dev = device, dev.hasTorch else {
-            if flashQ {
-                flashQ = false
-                DispatchQueue.main.async { self.flash = false; self.canFlash = false }
+            flashQ = false
+            DispatchQueue.main.async {
+                self.flash = false
+                self.canFlash = false
             }
             return
         }
+
         do {
             try dev.lockForConfiguration()
             defer { dev.unlockForConfiguration() }
 
             if flashQ {
-                // Torch availability can temporarily disappear during a lens hand-off or session restart.
-                // Never ask AVFoundation to enable a torch the active capture device cannot provide.
-                guard dev.isTorchAvailable, dev.isTorchModeSupported(.on) else {
+                guard dev.position == .back,
+                      dev.isTorchAvailable,
+                      dev.isTorchModeSupported(.on) else {
                     flashQ = false
                     if dev.isTorchModeSupported(.off) { dev.torchMode = .off }
-                    appliedTorch = -1
                     DispatchQueue.main.async { self.flash = false }
                     return
                 }
-                if ambientGains == nil, dev.whiteBalanceMode == .continuousAutoWhiteBalance {
-                    ambientGains = clampGains(dev.deviceWhiteBalanceGains, dev)
-                }
-                let level = min(max(torchLevel(), 0.05), AVCaptureDevice.maxAvailableTorchLevel)
+
+                // A steady, moderate output avoids aggressive light pumping as focus distance changes.
+                let level = min(max(AVCaptureDevice.maxAvailableTorchLevel * 0.75, 0.05),
+                                AVCaptureDevice.maxAvailableTorchLevel)
                 try dev.setTorchModeOn(level: level)
-                appliedTorch = level
-                let bias = min(max(-0.3, dev.minExposureTargetBias), dev.maxExposureTargetBias)
+                let bias = min(max(-0.2, dev.minExposureTargetBias), dev.maxExposureTargetBias)
                 dev.setExposureTargetBias(bias, completionHandler: nil)
             } else {
                 if dev.isTorchModeSupported(.off) { dev.torchMode = .off }
-                appliedTorch = -1
-                ambientGains = nil
-                appliedGains = nil
-                if dev.isWhiteBalanceModeSupported(.continuousAutoWhiteBalance) {
-                    dev.whiteBalanceMode = .continuousAutoWhiteBalance
-                }
                 dev.setExposureTargetBias(0, completionHandler: nil)
+                // Deliberately do not change whiteBalanceMode here. Continuous auto white balance
+                // is left untouched throughout the flash lifecycle.
             }
         } catch {
             flashQ = false
-            appliedTorch = -1
-            DispatchQueue.main.async { self.flash = false }
-            say("Flash could not be enabled: \(error.localizedDescription)")
+            if dev.isTorchModeSupported(.off) { dev.torchMode = .off }
+            DispatchQueue.main.async {
+                self.flash = false
+                self.status = "Flash could not be enabled: \(error.localizedDescription)"
+            }
         }
     }
 
-    // MARK: - Flash assist (1.8.0)
-
-    private func smoothstep(_ a: Double, _ b: Double, _ x: Double) -> Double {
-        let t = min(max((x - a) / (b - a), 0), 1)
-        return t * t * (3 - 2 * t)
-    }
-
-    /// 1 = subject very close, 0 = far. The lens position of the autofocus is the distance sensor we have.
-    private func nearTarget(_ dev: AVCaptureDevice) -> Double {
-        1.0 - smoothstep(0.08, 0.65, Double(dev.lensPosition))
-    }
-
-    /// Flash power follows distance: dim up close (no blown-out highlights), full power far away. The light
-    /// falls off with the square of the distance, so a fixed full-power flash made the picture swing wildly
-    /// whenever you moved the camera.
-    private func torchLevel() -> Float {
-        let level = Float(0.22 + 0.78 * (1.0 - nearSmooth))
-        return min(max(level, 0.05), AVCaptureDevice.maxAvailableTorchLevel)
-    }
-
-    private func clampGains(_ g: AVCaptureDevice.WhiteBalanceGains, _ dev: AVCaptureDevice) -> AVCaptureDevice.WhiteBalanceGains {
-        var r = g
-        let top = dev.maxWhiteBalanceGain
-        r.redGain = min(max(r.redGain, 1.0), top)
-        r.greenGain = min(max(r.greenGain, 1.0), top)
-        r.blueGain = min(max(r.blueGain, 1.0), top)
-        return r
-    }
-
-    private func blend(_ a: AVCaptureDevice.WhiteBalanceGains, _ b: AVCaptureDevice.WhiteBalanceGains, _ t: Float,
-                       _ dev: AVCaptureDevice) -> AVCaptureDevice.WhiteBalanceGains {
-        func mix(_ x: Float, _ y: Float) -> Float { x * powf(y / x, t) }   // geometric: even steps in color
-        var r = AVCaptureDevice.WhiteBalanceGains()
-        r.redGain = mix(a.redGain, b.redGain)
-        r.greenGain = mix(a.greenGain, b.greenGain)
-        r.blueGain = mix(a.blueGain, b.blueGain)
-        return clampGains(r, dev)
-    }
-
-    private func gainsDiffer(_ a: AVCaptureDevice.WhiteBalanceGains, _ b: AVCaptureDevice.WhiteBalanceGains) -> Bool {
-        abs(a.redGain - b.redGain) > 0.002 || abs(a.greenGain - b.greenGain) > 0.002 || abs(a.blueGain - b.blueGain) > 0.002
-    }
+    // MARK: - Camera transition monitor
 
     private func startAssist() {
         assistTimer?.cancel()
@@ -602,13 +551,10 @@ final class Camera: NSObject, ObservableObject, AVCaptureFileOutputRecordingDele
         timer.resume()
     }
 
-    /// 20 times a second on `queue`: notices a lens hand-over right away, and (flash on) glides the torch
-    /// power and the white balance with the distance of the subject instead of letting them jump.
+    /// Watches virtual-camera lens hand-offs. It does not modify torch power or white balance.
     private func assistTick() {
         guard let dev = device, session.isRunning else { return }
 
-        // Lens hand-over (ultra-wide <-> main). Noticed within 50 ms. While recording a one-shot refocus
-        // would pulse in the take, so it only re-aims the continuous autofocus; otherwise one fresh focus.
         let active = dev.isVirtualDevice ? dev.activePrimaryConstituent : dev
         if let lens = active?.deviceType, lens != lastLens {
             let first = lastLens == nil
@@ -623,77 +569,6 @@ final class Camera: NSObject, ObservableObject, AVCaptureFileOutputRecordingDele
                     kickFocus(after: 0.1)
                 }
             }
-        }
-
-        guard flashQ else { return }
-        guard dev.hasTorch, dev.isTorchAvailable, dev.isTorchModeSupported(.on) else {
-            flashQ = false
-            appliedTorch = -1
-            DispatchQueue.main.async { self.flash = false }
-            return
-        }
-
-        // Dims at once when the subject comes close, brightens slowly when it moves away. A focus search
-        // sweeps the lens position, and this keeps that from making the light pulse.
-        let target = nearTarget(dev)
-        nearSmooth += (target - nearSmooth) * (target > nearSmooth ? 0.25 : 0.05)
-
-        let level = min(max(torchLevel(), 0.05), AVCaptureDevice.maxAvailableTorchLevel)
-        let needTorch = abs(level - appliedTorch) > 0.015
-
-        var wanted: AVCaptureDevice.WhiteBalanceGains?
-        if steadyColorQ, let ambient = ambientGains, dev.isWhiteBalanceModeSupported(.locked) {
-            if torchGains == nil {
-                let values = AVCaptureDevice.WhiteBalanceTemperatureAndTintValues(temperature: 4700, tint: 0)
-                torchGains = clampGains(dev.deviceWhiteBalanceGains(for: values), dev)
-            }
-            if let flashLight = torchGains {
-                // Close: the flash is the light, so use the flash's white balance. Far: the room is the
-                // light, so use the room's. In between: slide, never jump.
-                let mixed = blend(ambient, flashLight, Float(nearSmooth), dev)
-                if dev.whiteBalanceMode != .locked || appliedGains.map({ gainsDiffer($0, mixed) }) ?? true {
-                    wanted = mixed
-                }
-            }
-        }
-
-        guard needTorch || wanted != nil, (try? dev.lockForConfiguration()) != nil else { return }
-        defer { dev.unlockForConfiguration() }
-        do {
-            if needTorch {
-                try dev.setTorchModeOn(level: level)
-                appliedTorch = level
-            }
-            if let wanted {
-                dev.setWhiteBalanceModeLocked(with: wanted, completionHandler: nil)
-                appliedGains = wanted
-            }
-        } catch {
-            if dev.isTorchModeSupported(.off) { dev.torchMode = .off }
-            flashQ = false
-            appliedTorch = -1
-            DispatchQueue.main.async {
-                self.flash = false
-                self.status = "Flash stopped: \(error.localizedDescription)"
-            }
-        }
-    }
-
-    /// Steady color on = while the flash is on, brightness and colors glide with distance instead of jumping.
-    func toggleSteadyColor() {
-        let value = !steadyColor
-        steadyColor = value
-        UserDefaults.standard.set(value, forKey: Camera.steadyColorKey)
-        queue.async {
-            self.steadyColorQ = value
-            if !value, let dev = self.device, dev.isWhiteBalanceModeSupported(.continuousAutoWhiteBalance),
-               (try? dev.lockForConfiguration()) != nil {
-                dev.whiteBalanceMode = .continuousAutoWhiteBalance
-                dev.unlockForConfiguration()
-                self.appliedGains = nil
-                self.ambientGains = nil
-            }
-            if value { self.applyTorch() }
         }
     }
 
@@ -949,23 +824,23 @@ final class Camera: NSObject, ObservableObject, AVCaptureFileOutputRecordingDele
     func toggleFlash() {
         guard canFlash else { return }
         queue.async {
-            guard let dev = self.device, dev.position == .back, dev.hasTorch else {
+            guard let dev = self.device,
+                  dev.position == .back,
+                  dev.hasTorch else {
                 self.flashQ = false
                 DispatchQueue.main.async { self.flash = false }
                 return
             }
-            let turningOn = !self.flashQ
-            if turningOn {
-                guard dev.isTorchAvailable, dev.isTorchModeSupported(.on) else {
-                    DispatchQueue.main.async {
-                        self.flash = false
-                        self.status = "Flash is temporarily unavailable. Try again in a moment."
-                    }
-                    return
+
+            if !self.flashQ && (!dev.isTorchAvailable || !dev.isTorchModeSupported(.on)) {
+                DispatchQueue.main.async {
+                    self.flash = false
+                    self.status = "Flash is temporarily unavailable. Try again in a moment."
                 }
-                self.nearSmooth = self.nearTarget(dev)
+                return
             }
-            self.flashQ = turningOn
+
+            self.flashQ.toggle()
             self.applyTorch()
             let enabled = self.flashQ
             DispatchQueue.main.async {
@@ -999,9 +874,6 @@ final class Camera: NSObject, ObservableObject, AVCaptureFileOutputRecordingDele
                 self.flashQ = false
                 DispatchQueue.main.async { self.flash = false }
             }
-            self.ambientGains = nil
-            self.torchGains = nil
-            self.appliedGains = nil
             self.lastLens = nil
             self.requestedFocusPoint = CGPoint(x: 0.5, y: 0.5)
             self.appliedQuality = ""      // forces a full re-apply on the other camera

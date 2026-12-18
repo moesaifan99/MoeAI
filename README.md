@@ -40,7 +40,7 @@ The GitHub Actions IPA is intentionally unsigned (`CODE_SIGNING_ALLOWED=NO`). Op
   - The former "Auto-Cut only" (no export) button is gone; it had no counterpart in the web app.
 - **Submit (1.7.6):** "Submit takes" moves the takes into an `Uploading` folder, closes the camera and sends them in the background. Each take goes up in 2 MB pieces (several at a time) using the same `/api/upload/init`, `/chunk`, `/complete` protocol as the CutAI web app, so no single request comes near Cloudflare's 100 MB limit (1.7.5 sent a whole take in one request: `Server error 413`). With several takes the app then starts `/api/combine` as a server job; the app does not wait for it (except for Stitch & Save, which waits for the join so it can bring the video back). A bar on the home screen shows progress. If the connection drops the upload retries and resumes the pieces that already arrived; if the app is closed it carries on at the next start; if it stops, **Retry** continues and **Delete takes** discards (when only the save to Photos is left it reads **Skip saving**). The takes are deleted from the iPhone only after the server has them. iOS may pause an app that is not on screen: keep MoeAI open until the bar says it is done.
 - **Review:** the camera stops while you review takes and restarts when you return. Each take plays in its own full-screen player that is created once, so playback no longer restarts or flashes.
-- **Motion clarity:** the shutter is capped at 1/(2 x fps) (never slower than 1/60 s). Digital stabilization is off because it warps close, moving subjects; the lens's optical stabilization still works.
+- **Motion clarity:** the maximum exposure is capped at 1/(3 x fps) (no slower than 1/120 s at 30 fps), subject to the sensor format's limits. Digital stabilization is off because it warps close, moving subjects; the lens's optical stabilization still works.
 - **Buttons:** every button, including unselected HD / 4K / 30 / 60 / 120 pills and the lens buttons, is tappable over its whole shape. Before 1.6.0 only the text of an unselected pill counted, so many taps fell through to the camera and showed the yellow focus box. Repeating a tap on the option that is already selected does nothing, and quick changes are merged into one camera reconfiguration.
 - **Zoom:** pinch with two fingers, tap the lens buttons (.5 / 1× / 2 / 5), or swipe on them (or tap the active one) to open the Apple-style zoom dial. The range follows what your iPhone and the selected format support.
 - Takes, review, reorder and delete work as before.
@@ -57,3 +57,10 @@ Device hardware determines which resolution/frame-rate combinations and which le
 ## 1.8.5
 - Hardened flash activation against unavailable torch states during camera/lens transitions. The UI now reflects the actual torch result, and flash turns off when switching to the front camera.
 - Shortened the maximum exposure time to reduce motion blur during fast camera push-ins and pull-backs, while respecting each camera format's supported exposure range.
+
+
+## 1.9.0
+- Removed the Steady Color (flash) control and its custom white-balance gain calculations/locking. The camera now keeps continuous automatic white balance while the torch is active.
+- Replaced distance-reactive flash pulsing with a fixed, moderate torch level to avoid repeated hardware changes while focusing or changing lenses.
+- Hardened flash state handling and ensure the torch is switched off when preview is paused or the camera is stopped.
+- Kept continuous autofocus/exposure tracking and short maximum exposure targets to reduce motion blur during fast camera movement.
