@@ -1,4 +1,4 @@
-# MoeAI iOS 1.8.0
+# MoeAI iOS 1.8.5
 
 
 This repository builds an unsigned iOS IPA with GitHub Actions. On Windows, use the separate `deploy.sh` script supplied alongside this project.
@@ -52,3 +52,8 @@ Device hardware determines which resolution/frame-rate combinations and which le
 - The build artifact is an unsigned IPA. Sideloadly signs it for your Apple account when installing.
 - Keep the same Apple account and app bundle ID when updating if you want to overwrite the installed app rather than install a separate copy.
 - A free Apple account's sideloaded app generally expires after 7 days; Sideloadly's refresh daemon can renew it when the PC and device are available.
+
+
+## 1.8.5
+- Hardened flash activation against unavailable torch states during camera/lens transitions. The UI now reflects the actual torch result, and flash turns off when switching to the front camera.
+- Shortened the maximum exposure time to reduce motion blur during fast camera push-ins and pull-backs, while respecting each camera format's supported exposure range.
