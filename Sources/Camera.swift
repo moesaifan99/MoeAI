@@ -16,9 +16,7 @@ final class Camera: NSObject, ObservableObject, AVCaptureFileOutputRecordingDele
     private var zoomTarget: CGFloat = 1.0      // zoom in "1x" units
     private var codecName = "HEVC"
     private var requestedFocusPoint = CGPoint(x: 0.5, y: 0.5)
-    private var lastPrimaryConstituentID: String?
     private var focusGeneration = 0            // cancels stale "wait for focus" loops
-    private var zoomGeneration = 0             // cancels stale "zoom settled" refocus checks
     private var lastScanAt = Date.distantPast  // rate limit for automatic refocus scans
     private var isRecordingFlag = false        // recording state readable from `queue`
 
@@ -185,7 +183,6 @@ final class Camera: NSObject, ObservableObject, AVCaptureFileOutputRecordingDele
         case .contrastDetection: s += 400
         default: break
         }
-        if format.isVideoStabilizationModeSupported(.standard) { s += 20 }
         s += Double(format.videoMaxZoomFactor) / 1000                                 // more zoom headroom = bigger sensor readout
         return s
     }
@@ -277,6 +274,7 @@ final class Camera: NSObject, ObservableObject, AVCaptureFileOutputRecordingDele
         var minUI: CGFloat = 1.0
         var maxUI: CGFloat = 5.0
         var uiZoom: CGFloat = 1.0
+        var macroCapable = false
 
         do {
             try dev.lockForConfiguration()
@@ -307,6 +305,7 @@ final class Camera: NSObject, ObservableObject, AVCaptureFileOutputRecordingDele
             let hasUltra = constituents.contains { $0.deviceType == .builtInUltraWideCamera }
             let hasTele = constituents.contains { $0.deviceType == .builtInTelephotoCamera }
             let switchOvers = dev.virtualDeviceSwitchOverVideoZoomFactors.map { CGFloat($0.doubleValue) }
+            macroCapable = hasUltra && dev.isVirtualDevice
             wideFactor = hasUltra ? (switchOvers.first ?? 2.0) : 1.0
 
             let low = dev.minAvailableVideoZoomFactor
@@ -342,14 +341,8 @@ final class Camera: NSObject, ObservableObject, AVCaptureFileOutputRecordingDele
         applyTorch()
         applyOutputSettings()
 
-        // Start every new format/lens setup with a clean full-scan autofocus.
-        queue.asyncAfter(deadline: .now() + 0.4) { [weak self] in
-            guard let self, !self.isRecordingFlag else { return }
-            self.scanFocus(at: self.requestedFocusPoint)
-        }
-
         let size = dims(dev.activeFormat)
-        let line = "\(size.0) × \(size.1)  ·  \(actualFPS) fps  ·  \(codecName)"
+        let line = "\(size.0) × \(size.1)  ·  \(actualFPS) fps  ·  \(codecName)  ·  " + (macroCapable ? "macro" : "no macro")
         let finalStops = newStops
         let lowUI = minUI
         let highUI = maxUI
@@ -373,11 +366,9 @@ final class Camera: NSObject, ObservableObject, AVCaptureFileOutputRecordingDele
     /// HEVC with a high bitrate so the file keeps the detail the sensor captured.
     private func applyOutputSettings() {
         guard !output.isRecording, let connection = output.connection(with: .video) else { return }
-        // Standard stabilization steadies a hand-held phone with only a tiny crop.
-        if connection.isVideoStabilizationSupported {
-            let supported = device?.activeFormat.isVideoStabilizationModeSupported(.standard) ?? false
-            connection.preferredVideoStabilizationMode = supported ? .standard : .off
-        }
+        // Digital stabilization warps and delays the picture (wobble on close, moving subjects), so it
+        // stays off. The lens's own optical stabilization still works.
+        if connection.isVideoStabilizationSupported { connection.preferredVideoStabilizationMode = .off }
         let is4K = quality == "4K"
         let megabits: Int
         if fps >= 120 { megabits = is4K ? 120 : 50 }
@@ -546,14 +537,6 @@ final class Camera: NSObject, ObservableObject, AVCaptureFileOutputRecordingDele
                 if ramp { dev.ramp(toVideoZoomFactor: factor, withRate: 5.0) }
                 else { dev.videoZoomFactor = factor }
             } catch { self.say("Zoom unavailable: \(error.localizedDescription)") }
-            // Zoom and lens changes can leave a multi-lens camera briefly soft. Once the zoom has
-            // stopped moving, run one full autofocus scan (not while recording, it would be visible).
-            self.zoomGeneration += 1
-            let generation = self.zoomGeneration
-            self.queue.asyncAfter(deadline: .now() + 0.45) { [weak self] in
-                guard let self, generation == self.zoomGeneration, !self.isRecordingFlag else { return }
-                self.scanFocus(at: self.requestedFocusPoint)
-            }
         }
     }
 
@@ -587,18 +570,8 @@ final class Camera: NSObject, ObservableObject, AVCaptureFileOutputRecordingDele
         queue.async {
             guard let dev = self.device else { return }
             var macro = false
-            var lensChanged = false
             if dev.isVirtualDevice, let primary = dev.activePrimaryConstituent {
                 macro = primary.deviceType == .builtInUltraWideCamera && displayedZoom >= 0.98
-                // A virtual camera can change physical lenses without changing its input.
-                // When that happens, run one fresh autofocus scan so the new lens snaps into focus.
-                if self.lastPrimaryConstituentID != primary.uniqueID {
-                    lensChanged = self.lastPrimaryConstituentID != nil
-                    self.lastPrimaryConstituentID = primary.uniqueID
-                }
-            }
-            if lensChanged, !self.isRecordingFlag, Date().timeIntervalSince(self.lastScanAt) > 2.0 {
-                self.scanFocus(at: self.requestedFocusPoint)
             }
             let info = wantInfo ? self.focusDescription(dev) : ""
             DispatchQueue.main.async {

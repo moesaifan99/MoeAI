@@ -1,4 +1,4 @@
-# CutAI iOS 1.0.5
+# CutAI iOS 1.5.0
 
 
 This repository builds an unsigned iOS IPA with GitHub Actions. On Windows, use the separate `deploy.sh` script supplied alongside this project.
@@ -26,8 +26,8 @@ The GitHub Actions IPA is intentionally unsigned (`CODE_SIGNING_ALLOWED=NO`). Op
 ## Camera
 
 - **Quality:** the camera picks the exact resolution and frame rate you select (HD 1920×1080 or 4K 3840×2160 at 30/60/120), ranks the formats iOS offers, records HEVC at a high bitrate, and records SDR. After each take the saved file is read back and its real resolution, fps, codec and bitrate are shown on screen and in the review list.
-- **Focus:** continuous autofocus is on across the whole frame, including close range, with smooth autofocus off so the lens reacts immediately. The format picker prefers phase-detection autofocus formats. After a zoom change, a lens switch, a tap, or a new format, the camera runs one full autofocus scan and then returns to continuous autofocus (never while recording). On iPhones with an ultra-wide lens the app uses the multi-lens camera so iOS can switch lenses for close-up focus (shown as **Auto macro**). Tap the green format pill at the top to show a live readout: active lens, autofocus type, closest focus distance and lens position.
-- **Motion clarity:** the shutter is capped at 1/(2 x fps) (never slower than 1/60 s), and standard video stabilization is on.
+- **Focus:** pure continuous autofocus across the whole frame with smooth autofocus off, so the lens reacts immediately. The app no longer forces extra focus scans on zoom, lens or format changes (those caused visible focus pulses). Only a tap on the screen triggers a scan, then continuous autofocus resumes. iOS switches between lenses by itself for close-ups (**Auto macro**). The format pill shows `macro` when the chosen resolution/frame rate keeps the multi-lens camera, or `no macro` when iOS only offers a single lens for it. Tap the pill for a live readout of the lens, autofocus type and lens position.
+- **Motion clarity:** the shutter is capped at 1/(2 x fps) (never slower than 1/60 s). Digital stabilization is off because it warps close, moving subjects; the lens's optical stabilization still works.
 - **Zoom:** pinch with two fingers, tap the lens buttons (.5 / 1× / 2 / 5), or swipe on them (or tap the active one) to open the Apple-style zoom dial. The range follows what your iPhone and the selected format support.
 - Takes, review, reorder, delete and Submit & Cut work as before.
 

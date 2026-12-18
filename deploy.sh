@@ -35,11 +35,19 @@ gh auth status >/dev/null 2>&1 || fail "Run: gh auth login"
 TMP=""
 DOWNLOAD_TMP=""
 
+KEEP_TEMP=""
+
 cleanup() {
+  # Sideloadly keeps working in these folders after this script ends, so never delete them then.
+  [[ -z "$KEEP_TEMP" ]] || return 0
   [[ -z "$TMP" ]] || rm -rf "$TMP"
   [[ -z "$DOWNLOAD_TMP" ]] || rm -rf "$DOWNLOAD_TMP"
 }
 trap cleanup EXIT
+
+# Remove leftovers from earlier deploys (older than one day).
+find "${TMPDIR:-/tmp}" -maxdepth 1 -type d \( -name 'moeai-deploy.*' -o -name 'moeai-ipa.*' \) -mmin +1440 \
+  -exec rm -rf {} + 2>/dev/null || true
 
 if [[ "$MODE" == "normal" ]]; then
 
@@ -321,7 +329,11 @@ done
 
 if [[ -n "$SIDELOADLY" ]]; then
   info "Opening $IPA_NAME in Sideloadly..."
-  "$SIDELOADLY" "$(cygpath -w "$FINAL_IPA")" >/dev/null 2>&1 &
+  # Sideloadly copies the IPA into its temp folder and installs from there. Give it a folder that
+  # stays alive after this script exits (deleting it mid-install gives "os error 3, path not found").
+  KEEP_TEMP=1
+  SL_TMP="$(cygpath -w "$DOWNLOAD_TMP")"
+  TEMP="$SL_TMP" TMP="$SL_TMP" "$SIDELOADLY" "$(cygpath -w "$FINAL_IPA")" >/dev/null 2>&1 &
   disown || true
 
   # PowerShell UI Automation script: waits for the Sideloadly window, waits for the iPhone to appear
