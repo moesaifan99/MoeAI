@@ -3,7 +3,7 @@ import UIKit
 import AVFoundation
 import AVKit
 
-/// Camera preview with tap-to-focus and two-finger pinch-to-zoom.
+/// Camera preview with (silent) tap-to-focus and two-finger pinch-to-zoom.
 struct Preview: UIViewRepresentable {
     let session: AVCaptureSession
     let onTap: (CGPoint, CGPoint) -> Void                      // (point in view, point in camera space)
@@ -60,7 +60,7 @@ struct TakeReview: View {
     let submit: (Bool) -> Void
     let recordMore: () -> Void
     let delete: (URL) -> Void
-    @State private var previewURL: URL?
+    @State private var previewItem: PreviewItem?
     @State private var originalOrder: [URL] = []
 
     var body: some View {
@@ -69,7 +69,7 @@ struct TakeReview: View {
                 Section("Review and arrange") {
                     ForEach(Array(takes.enumerated()), id: \.element) { index, file in
                         HStack(spacing: 12) {
-                            Button { previewURL = file } label: {
+                            Button { previewItem = PreviewItem(file) } label: {
                                 Image(systemName: "play.circle.fill").font(.title2)
                             }
                             .buttonStyle(.plain)
@@ -115,12 +115,11 @@ struct TakeReview: View {
                 ToolbarItem(placement: .topBarTrailing) { EditButton() }
             }
             .onAppear { if originalOrder.isEmpty { originalOrder = takes } }
-            .sheet(item: Binding(get: { previewURL.map(PreviewItem.init) }, set: { previewURL = $0?.url })) { item in
-                NavigationStack {
-                    VideoPlayer(player: AVPlayer(url: item.url))
-                        .ignoresSafeArea()
-                        .toolbar { ToolbarItem(placement: .topBarTrailing) { Button("Done") { previewURL = nil } } }
-                }
+            // The player lives in its own view with its own state. Before 1.7.5 a new AVPlayer was created every
+            // time this screen refreshed (which happens whenever the camera or a take's info updates), so the
+            // video restarted and flashed at random.
+            .fullScreenCover(item: $previewItem) { item in
+                TakePlayerScreen(url: item.url) { previewItem = nil }
             }
         }
     }
@@ -139,6 +138,62 @@ private struct PreviewItem: Identifiable {
     let url: URL
     var id: URL { url }
     init(_ url: URL) { self.url = url }
+}
+
+/// Owns exactly one AVPlayer for one take.
+private final class PlayerHolder: ObservableObject {
+    let player: AVPlayer
+    init(url: URL) {
+        player = AVPlayer(url: url)
+        player.actionAtItemEnd = .pause
+    }
+}
+
+private struct PlayerController: UIViewControllerRepresentable {
+    let player: AVPlayer
+
+    func makeUIViewController(context: Context) -> AVPlayerViewController {
+        let controller = AVPlayerViewController()
+        controller.player = player
+        controller.videoGravity = .resizeAspect
+        controller.allowsPictureInPicturePlayback = false
+        controller.entersFullScreenWhenPlaybackBegins = false
+        controller.view.backgroundColor = .black
+        return controller
+    }
+
+    func updateUIViewController(_ controller: AVPlayerViewController, context: Context) {
+        if controller.player !== player { controller.player = player }
+    }
+}
+
+private struct TakePlayerScreen: View {
+    let close: () -> Void
+    @StateObject private var holder: PlayerHolder
+
+    init(url: URL, close: @escaping () -> Void) {
+        self.close = close
+        _holder = StateObject(wrappedValue: PlayerHolder(url: url))
+    }
+
+    var body: some View {
+        ZStack(alignment: .topTrailing) {
+            Color.black.ignoresSafeArea()
+            PlayerController(player: holder.player).ignoresSafeArea()
+            Button(action: close) {
+                Text("Done")
+                    .font(.system(size: 14, weight: .bold))
+                    .foregroundColor(.white)
+                    .padding(.horizontal, 16).padding(.vertical, 8)
+                    .background(glassFill, in: Capsule())
+                    .contentShape(Capsule())
+            }
+            .buttonStyle(.plain)
+            .padding(.top, 8).padding(.trailing, 16)
+        }
+        .onAppear { holder.player.play() }
+        .onDisappear { holder.player.pause() }
+    }
 }
 
 
@@ -195,15 +250,6 @@ private struct GlassCircleButton: View {
     }
 }
 
-/// Four yellow corner brackets shown where you tapped to focus.
-private struct FocusBox: View {
-    var body: some View {
-        RoundedRectangle(cornerRadius: 3)
-            .stroke(cutaiYellow, lineWidth: 1.5)
-            .frame(width: 74, height: 74)
-    }
-}
-
 // MARK: - Recorder screen
 
 struct Recorder: View {
@@ -213,25 +259,18 @@ struct Recorder: View {
     @State private var reviewing = false
     @State private var dialOpen = false
     @State private var dialHide: DispatchWorkItem?
-    @State private var focusPoint: CGPoint?
-    @State private var focusTick = 0
+    @State private var flipTurns = 0
 
     var body: some View {
         ZStack {
             Preview(
                 session: camera.session,
-                onTap: { layerPoint, devicePoint in handleTap(layerPoint, devicePoint) },
+                onTap: { _, devicePoint in camera.focus(at: devicePoint) },   // focuses silently: no square
                 onPinch: { state, scale in handlePinch(state, scale) }
             )
             .ignoresSafeArea()
-            .overlay {
-                if let focusPoint {
-                    FocusBox()
-                        .position(x: focusPoint.x, y: focusPoint.y)
-                        .transition(.opacity)
-                        .allowsHitTesting(false)
-                }
-            }
+            .blur(radius: camera.flipping ? 22 : 0)
+            .animation(.easeInOut(duration: 0.25), value: camera.flipping)
 
             VStack(spacing: 10) {
                 VStack(spacing: 10) {
@@ -244,7 +283,7 @@ struct Recorder: View {
 
                 Spacer()
 
-                macroButton
+                macroBadge
                 zoomArea
                 bottomBar.padding(.horizontal, 24)
             }
@@ -261,6 +300,7 @@ struct Recorder: View {
                        recordMore: { reviewing = false },
                        delete: { camera.removeTake($0) })
         }
+        .onChange(of: reviewing) { _, isReviewing in camera.setPreviewActive(!isReviewing) }
         .onAppear { camera.start(); UIApplication.shared.isIdleTimerDisabled = true }
         .onDisappear { camera.stop(); UIApplication.shared.isIdleTimerDisabled = false }
         .onReceive(NotificationCenter.default.publisher(for: AVAudioSession.routeChangeNotification)) { _ in camera.refresh() }
@@ -288,8 +328,9 @@ struct Recorder: View {
                 micMenu
                 Spacer()
             }
-            GlassCircleButton(systemName: camera.flash ? "bolt.fill" : "bolt.slash",
-                              tint: camera.flash ? cutaiYellow : Color.white) { camera.toggleFlash() }
+            GlassCircleButton(systemName: camera.flash && camera.canFlash ? "bolt.fill" : "bolt.slash",
+                              tint: camera.flash && camera.canFlash ? cutaiYellow : Color.white) { camera.toggleFlash() }
+                .opacity(camera.canFlash ? 1 : 0.35)
         }
     }
 
@@ -366,21 +407,42 @@ struct Recorder: View {
         }
     }
 
-    /// Manual macro switch: one tap to the ultra-wide lens (close-ups), one tap back to the main lens.
-    @ViewBuilder private var macroButton: some View {
-        if camera.minZoom < 0.99 {
-            let on = camera.zoom < 0.98
-            Button { camera.toggleMacro() } label: {
-                HStack(spacing: 5) {
-                    Image(systemName: "camera.macro").font(.system(size: 11, weight: .bold))
-                    Text(on ? "Macro ON" : "Macro").font(.system(size: 12, weight: .bold))
-                }
-                .foregroundColor(on ? cutaiYellow : Color.white)
-                .padding(.horizontal, 14).padding(.vertical, 8)
-                .background(glassFill, in: Capsule())
-                .contentShape(Capsule())
+    /// Shown only while the camera has switched to the ultra-wide lens by itself for a close subject (like the
+    /// yellow flower in Apple's Camera app). Nothing to press: it switches on and off automatically.
+    @ViewBuilder private var macroBadge: some View {
+        if camera.macroActive && !camera.isFront {
+            HStack(spacing: 5) {
+                Image(systemName: "camera.macro").font(.system(size: 11, weight: .bold))
+                Text("Macro").font(.system(size: 12, weight: .bold))
+            }
+            .foregroundColor(cutaiYellow)
+            .padding(.horizontal, 14).padding(.vertical, 8)
+            .background(glassFill, in: Capsule())
+            .allowsHitTesting(false)
+            .transition(.opacity)
+        }
+    }
+
+    /// Native-style flip button: front / back camera.
+    @ViewBuilder private var flipButton: some View {
+        if !camera.recording && !dialOpen {
+            Button {
+                flipTurns += 1
+                camera.flipCamera()
+            } label: {
+                Image(systemName: "arrow.triangle.2.circlepath.camera")
+                    .font(.system(size: 19, weight: .semibold))
+                    .foregroundColor(.white)
+                    .rotationEffect(.degrees(Double(flipTurns) * 180))
+                    .animation(.easeInOut(duration: 0.4), value: flipTurns)
+                    .frame(width: 48, height: 48)
+                    .background(glassFill, in: Circle())
+                    .contentShape(Circle())
             }
             .buttonStyle(.plain)
+            .disabled(camera.flipping || camera.busy)
+            .padding(.trailing, 24)
+            .transition(.opacity)
         }
     }
 
@@ -396,6 +458,7 @@ struct Recorder: View {
             }
         }
         .frame(height: 114, alignment: .bottom)
+        .overlay(alignment: .bottomTrailing) { flipButton }
     }
 
     private var bottomBar: some View {
@@ -464,16 +527,6 @@ struct Recorder: View {
     }
 
     // MARK: Actions
-
-    private func handleTap(_ layerPoint: CGPoint, _ devicePoint: CGPoint) {
-        camera.focus(at: devicePoint)
-        withAnimation(.easeOut(duration: 0.12)) { focusPoint = layerPoint }
-        focusTick += 1
-        let tick = focusTick
-        DispatchQueue.main.asyncAfter(deadline: .now() + 1.3) {
-            if focusTick == tick { withAnimation(.easeOut(duration: 0.25)) { focusPoint = nil } }
-        }
-    }
 
     private func handlePinch(_ state: UIGestureRecognizer.State, _ scale: CGFloat) {
         camera.pinch(state, scale)

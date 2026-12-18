@@ -26,6 +26,10 @@ final class Camera: NSObject, ObservableObject, AVCaptureFileOutputRecordingDele
     private let wantedLock = NSLock()          // newest quality / fps asked for (any thread)
     private var wantedQuality = "4K"
     private var wantedFPS = 30
+    private var position: AVCaptureDevice.Position = .back   // back or front camera (queue)
+    private var focusKickGen = 0               // newest "refocus" request; older ones cancel themselves
+    private var adjustingSince: Date?          // when autofocus started hunting (watchdog)
+    private var lastKickAt = Date.distantPast
 
     // Owned by the main thread.
     private var recordingStartedAt: Date?
@@ -60,6 +64,10 @@ final class Camera: NSObject, ObservableObject, AVCaptureFileOutputRecordingDele
     @Published var takeSizes: [URL: Int64] = [:]
     @Published var takeInfo: [URL: String] = [:]
     @Published var currentTakeNumber = 1
+    @Published var isFront = false               // front (selfie) camera in use
+    @Published var flipping = false              // true while switching cameras (preview blurs briefly)
+    @Published var macroActive = false           // ultra-wide lens engaged automatically for a close subject
+    @Published var canFlash = true               // the active camera has a torch (the front one does not)
 
     /// Points of finger travel on the zoom dial for one doubling of zoom.
     static let dialPointsPerOctave: CGFloat = 109
@@ -85,20 +93,11 @@ final class Camera: NSObject, ObservableObject, AVCaptureFileOutputRecordingDele
 
     private func configure() {
         do {
-            try audio.setCategory(.playAndRecord, mode: .videoRecording, options: [.allowBluetooth, .defaultToSpeaker])
-            try audio.setActive(true)
-            if let savedUID = UserDefaults.standard.string(forKey: "cutaiPreferredMicUID"),
-               let savedInput = audio.availableInputs?.first(where: { $0.uid == savedUID }) {
-                try audio.setPreferredInput(savedInput)
-            } else if let external = audio.availableInputs?.first(where: {
-                [.usbAudio, .bluetoothHFP, .headsetMic, .lineIn].contains($0.portType)
-            }) {
-                try audio.setPreferredInput(external)
-            }
+            try activateRecordingAudio()
 
             // Prefer the multi-lens "virtual" camera so iOS can switch to the ultra-wide lens
             // for close-up (macro) focus and for 0.5x, exactly like Apple's Camera app.
-            guard let first = captureDevices().first else { throw Failure("No back camera is available.") }
+            guard let first = captureDevices().first else { throw Failure("No camera is available.") }
             let newVideoInput = try AVCaptureDeviceInput(device: first)
             var newAudioInput: AVCaptureDeviceInput?
             if let audioDevice = AVCaptureDevice.default(for: .audio) {
@@ -120,10 +119,48 @@ final class Camera: NSObject, ObservableObject, AVCaptureFileOutputRecordingDele
             applyWantedSettings()
             session.startRunning()
             installObservers()
+            kickFocus(after: 0.5)
         } catch {
             say(error.localizedDescription)
         }
         refresh()
+    }
+
+    /// Mic routing for recording (also used again when coming back from the review screen).
+    private func activateRecordingAudio() throws {
+        try audio.setCategory(.playAndRecord, mode: .videoRecording, options: [.allowBluetooth, .defaultToSpeaker])
+        try audio.setActive(true)
+        if let savedUID = UserDefaults.standard.string(forKey: "cutaiPreferredMicUID"),
+           let savedInput = audio.availableInputs?.first(where: { $0.uid == savedUID }) {
+            try audio.setPreferredInput(savedInput)
+        } else if let external = audio.availableInputs?.first(where: {
+            [.usbAudio, .bluetoothHFP, .headsetMic, .lineIn].contains($0.portType)
+        }) {
+            try audio.setPreferredInput(external)
+        }
+    }
+
+    /// The camera stops while you review takes (so playback has the whole decoder and the screen to
+    /// itself, no flashing) and starts again when you come back to the recorder.
+    func setPreviewActive(_ active: Bool) {
+        queue.async {
+            if active {
+                try? self.activateRecordingAudio()
+                if !self.session.isRunning { self.session.startRunning() }
+                self.applyTorch()
+                self.kickFocus(after: 0.4)
+            } else {
+                guard !self.output.isRecording else { return }
+                if let dev = self.device, dev.hasTorch, (try? dev.lockForConfiguration()) != nil {
+                    if dev.isTorchModeSupported(.off) { dev.torchMode = .off }
+                    dev.unlockForConfiguration()
+                }
+                if self.session.isRunning { self.session.stopRunning() }
+                try? self.audio.setCategory(.playback, mode: .moviePlayback, options: [])
+                try? self.audio.setActive(true)
+            }
+        }
+        if active { refresh() }
     }
 
     private func installObservers() {
@@ -159,12 +196,13 @@ final class Camera: NSObject, ObservableObject, AVCaptureFileOutputRecordingDele
 
     // MARK: - Device and format selection
 
-    /// Back cameras, best first: triple, dual-wide, dual, single wide.
+    /// Cameras of the selected side, best first. Back: triple, dual-wide, dual, single wide. Front: TrueDepth / wide.
     private func captureDevices() -> [AVCaptureDevice] {
         let order: [AVCaptureDevice.DeviceType] = [
-            .builtInTripleCamera, .builtInDualWideCamera, .builtInDualCamera, .builtInWideAngleCamera
+            .builtInTripleCamera, .builtInDualWideCamera, .builtInDualCamera, .builtInWideAngleCamera,
+            .builtInTrueDepthCamera
         ]
-        let found = AVCaptureDevice.DiscoverySession(deviceTypes: order, mediaType: .video, position: .back).devices
+        let found = AVCaptureDevice.DiscoverySession(deviceTypes: order, mediaType: .video, position: position).devices
         return found.sorted {
             (order.firstIndex(of: $0.deviceType) ?? 99) < (order.firstIndex(of: $1.deviceType) ?? 99)
         }
@@ -322,10 +360,10 @@ final class Camera: NSObject, ObservableObject, AVCaptureFileOutputRecordingDele
 
             // Let iOS pick the lens by zoom, light and focus distance (this is what enables macro).
             if dev.isVirtualDevice {
-                // .auto let iOS swap lenses by itself (focus distance, light): each swap froze and blurred the
-                // picture for a moment. Restricted to zoom changes, the lens only changes when YOU change the
-                // zoom (lens buttons, pinch, Macro button) and never on its own.
-                dev.setPrimaryConstituentDeviceSwitchingBehavior(.restricted, restrictedSwitchingBehaviorConditions: [.videoZoomChanged])
+                // Automatic, like Apple's Camera app: close subjects switch to the ultra-wide lens (macro) and
+                // back by themselves, so a sharp picture never needs a button. (1.7.0 to 1.7.4 locked the lens
+                // to zoom changes and the main lens cannot focus closer than about 20 cm, which looked blurry.)
+                dev.setPrimaryConstituentDeviceSwitchingBehavior(.auto, restrictedSwitchingBehaviorConditions: [])
             }
 
             // Zoom geometry. On multi-lens cameras videoZoomFactor 1.0 is the ultra-wide lens,
@@ -370,9 +408,16 @@ final class Camera: NSObject, ObservableObject, AVCaptureFileOutputRecordingDele
 
         applyTorch()
         applyOutputSettings(is4K: is4K, fps: actualFPS)
+        // A new format, lens or camera restarts the sensor and the lens can stay parked where it was (the
+        // readout stuck at "lens 1.00" with a soft picture). Always refocus once the new setup is running,
+        // so every resolution / fps / camera combination comes up sharp without touching anything.
+        kickFocus(after: 0.3)
 
         let size = dims(dev.activeFormat)
-        let line = "\(size.0) × \(size.1)  ·  \(actualFPS) fps  ·  \(codecName)  ·  " + (macroCapable ? "macro" : "no macro")
+        let front = position == .front
+        let hasTorch = dev.hasTorch
+        let line = "\(size.0) × \(size.1)  ·  \(actualFPS) fps  ·  \(codecName)  ·  "
+            + (front ? "front" : (macroCapable ? "auto macro" : "no macro"))
         let finalStops = newStops
         let lowUI = minUI
         let highUI = maxUI
@@ -385,6 +430,8 @@ final class Camera: NSObject, ObservableObject, AVCaptureFileOutputRecordingDele
             self.stops = finalStops
             self.zoom = shownZoom
             self.formatLine = line
+            self.isFront = front
+            self.canFlash = hasTorch
             if !exact {
                 self.status = "This iPhone can't capture \(qualityName) at \(actualFPS) fps. Using \(size.0) × \(size.1)."
             } else if self.status.hasPrefix("This iPhone can't") {
@@ -400,6 +447,11 @@ final class Camera: NSObject, ObservableObject, AVCaptureFileOutputRecordingDele
         // Digital stabilization warps and delays the picture (wobble on close, moving subjects), so it
         // stays off. The lens's own optical stabilization still works.
         if connection.isVideoStabilizationSupported { connection.preferredVideoStabilizationMode = .off }
+        // The selfie preview is mirrored like a mirror, but the saved take is not (text and logos stay readable).
+        if connection.isVideoMirroringSupported {
+            connection.automaticallyAdjustsVideoMirroring = false
+            connection.isVideoMirrored = false
+        }
         let megabits: Int
         if rate >= 120 { megabits = is4K ? 120 : 50 }
         else if rate >= 60 { megabits = is4K ? 80 : 32 }
@@ -582,38 +634,68 @@ final class Camera: NSObject, ObservableObject, AVCaptureFileOutputRecordingDele
         let wantInfo = showFocusInfo
         queue.async {
             guard let dev = self.device else { return }
-            // After a lens change (you changed zoom across a lens boundary) the new lens can keep the old
-            // lens's focus. Do one fresh focus on the new lens so it is sharp right away.
-            let lens = dev.isVirtualDevice ? dev.activePrimaryConstituent?.deviceType : dev.deviceType
+            let active = dev.isVirtualDevice ? dev.activePrimaryConstituent : dev
+            let lens = active?.deviceType
+            // After an automatic lens change (macro on / off) the new lens can keep the old lens's focus.
+            // Do one fresh focus on it so it is sharp right away (not while recording).
             if let lens, lens != self.lastLens {
                 let first = self.lastLens == nil
                 self.lastLens = lens
-                if !first { self.kickFocus() }
+                if !first { self.kickFocus(after: 0.1) }
             }
+            // Watchdog: autofocus that keeps hunting for more than 1.5 s gets one fresh start.
+            if dev.isAdjustingFocus && !self.isRecordingFlag {
+                if self.adjustingSince == nil { self.adjustingSince = Date() }
+                if let since = self.adjustingSince, Date().timeIntervalSince(since) > 1.5,
+                   Date().timeIntervalSince(self.lastKickAt) > 3 {
+                    self.adjustingSince = nil
+                    self.kickFocus()
+                }
+            } else {
+                self.adjustingSince = nil
+            }
+            let macro = dev.isVirtualDevice && lens == .builtInUltraWideCamera && self.zoomTarget > 0.98
             let info = wantInfo ? self.focusDescription(dev) : ""
             DispatchQueue.main.async {
+                if macro != self.macroActive { self.macroActive = macro }
                 if wantInfo, info != self.focusInfo { self.focusInfo = info }
             }
         }
     }
 
-    /// One decisive autofocus, then straight back to continuous autofocus. Runs on `queue`.
-    private func kickFocus() {
-        guard let dev = device, (try? dev.lockForConfiguration()) != nil else { return }
-        if dev.isFocusModeSupported(.autoFocus) { dev.focusMode = .autoFocus }
-        dev.unlockForConfiguration()
-        queue.asyncAfter(deadline: .now() + 0.3) { [weak self] in
-            guard let self, let dev = self.device, (try? dev.lockForConfiguration()) != nil else { return }
-            self.configureFocus(dev)
-            dev.unlockForConfiguration()
+    /// One decisive autofocus, then straight back to continuous autofocus. Runs on `queue` (any thread may
+    /// call it). Newer calls cancel older ones. Never runs while recording (a refocus would pulse in the take).
+    private func kickFocus(after delay: TimeInterval = 0) {
+        queue.async {
+            self.focusKickGen += 1
+            let gen = self.focusKickGen
+            self.queue.asyncAfter(deadline: .now() + delay) { [weak self] in
+                guard let self, gen == self.focusKickGen, !self.isRecordingFlag, let dev = self.device else { return }
+                self.lastKickAt = Date()
+                if (try? dev.lockForConfiguration()) != nil {
+                    if dev.isFocusPointOfInterestSupported { dev.focusPointOfInterest = self.requestedFocusPoint }
+                    if dev.isFocusModeSupported(.autoFocus) { dev.focusMode = .autoFocus }
+                    if dev.isExposurePointOfInterestSupported { dev.exposurePointOfInterest = self.requestedFocusPoint }
+                    dev.unlockForConfiguration()
+                }
+                self.finishKick(gen: gen, tries: 0)
+            }
         }
     }
 
-    /// Macro on = the ultra-wide lens at 0.5x (full sensor, no crop, focuses from about 2 cm).
-    /// Macro off = back to the main lens at 1x. It only ever changes when you tap the button.
-    func toggleMacro() {
-        guard minZoom < 0.99 else { return }
-        setZoom(zoom < 0.98 ? 1.0 : minZoom)
+    /// Waits until the one-shot focus has settled (at most about 2 s), then returns to continuous autofocus.
+    private func finishKick(gen: Int, tries: Int) {
+        queue.asyncAfter(deadline: .now() + 0.15) { [weak self] in
+            guard let self, gen == self.focusKickGen, let dev = self.device else { return }
+            if dev.isAdjustingFocus && tries < 13 && !self.isRecordingFlag {
+                self.finishKick(gen: gen, tries: tries + 1)
+                return
+            }
+            if (try? dev.lockForConfiguration()) != nil {
+                self.configureFocus(dev)
+                dev.unlockForConfiguration()
+            }
+        }
     }
 
     // MARK: - UI actions
@@ -640,8 +722,38 @@ final class Camera: NSObject, ObservableObject, AVCaptureFileOutputRecordingDele
     }
 
     func toggleFlash() {
+        guard canFlash else { return }
         flash.toggle()
         queue.async { self.applyTorch() }
+    }
+
+    /// Front / back camera, like the flip button in Apple's Camera app. Keeps the chosen resolution and fps
+    /// when the other camera supports them (otherwise the nearest one, shown in the status line).
+    func flipCamera() {
+        guard !recording, !flipping, session.isRunning else { return }
+        flipping = true
+        let toFront = !isFront
+        queue.async {
+            let previous = self.position
+            self.position = toFront ? .front : .back
+            guard !self.captureDevices().isEmpty else {
+                self.position = previous
+                self.say("That camera is not available on this iPhone.")
+                DispatchQueue.main.async { self.flipping = false }
+                return
+            }
+            if let dev = self.device, dev.hasTorch, (try? dev.lockForConfiguration()) != nil {
+                if dev.isTorchModeSupported(.off) { dev.torchMode = .off }
+                dev.unlockForConfiguration()
+            }
+            self.zoomTarget = 1.0
+            self.lastLens = nil
+            self.requestedFocusPoint = CGPoint(x: 0.5, y: 0.5)
+            self.appliedQuality = ""      // forces a full re-apply on the other camera
+            self.applyWantedSettings()
+            if self.appliedQuality.isEmpty { self.position = previous }   // could not switch: stay where we were
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.25) { self.flipping = false }
+        }
     }
 
     func refresh() {
