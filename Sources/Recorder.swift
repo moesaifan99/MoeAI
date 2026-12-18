@@ -57,11 +57,16 @@ struct TakeReview: View {
     let durations: [URL: TimeInterval]
     let sizes: [URL: Int64]
     let infos: [URL: String]
-    let submit: (Bool) -> Void
+    /// .cut = "Submit & Cut" of the CutAI web app, .stitchSave = its "Stitch & save to phone".
+    let submit: (SubmitMode) -> Void
+    /// One take is not submitted (same as the web app): it is saved to Photos and stays in the takes.
+    let saveSingle: (URL) async -> String
     let recordMore: () -> Void
     let delete: (URL) -> Void
     @State private var previewItem: PreviewItem?
     @State private var originalOrder: [URL] = []
+    @State private var notice: String?
+    @State private var savingSingle = false
 
     var body: some View {
         NavigationStack {
@@ -94,25 +99,48 @@ struct TakeReview: View {
                     .onMove { takes.move(fromOffsets: $0, toOffset: $1) }
                 }
                 Section {
-                    Text("Your takes are sent in the order shown. The camera closes and sending carries on in the background; your CutAI server does the rest. Choose whether it should export after Auto-Cut.")
+                    Text("Your takes are joined in the order shown, under one parent video on your CutAI server. The camera closes and sending carries on in the background.")
                         .font(.footnote).foregroundStyle(.secondary)
-                    Button { submit(true) } label: {
+                    Button { submit(.cut) } label: {
                         Label("Submit takes · Auto-Cut + Export", systemImage: "scissors")
                             .frame(maxWidth: .infinity)
                     }
                     .disabled(takes.isEmpty)
                     .bold()
-                    Button { submit(false) } label: {
-                        Label("Submit takes · Auto-Cut only", systemImage: "scissors")
+                    Text("Submit & Cut: joins the takes, then Auto-Cut and export run on the server.")
+                        .font(.caption2).foregroundStyle(.secondary)
+                    Button {
+                        if takes.count == 1, let only = takes.first {
+                            guard !savingSingle else { return }
+                            savingSingle = true
+                            Task {
+                                notice = await saveSingle(only)
+                                savingSingle = false
+                            }
+                        } else {
+                            submit(.stitchSave)
+                        }
+                    } label: {
+                        Label(takes.count > 1 ? "Submit takes · Stitch & Save to Phone" : "Save take to Phone",
+                              systemImage: "square.and.arrow.down")
                             .frame(maxWidth: .infinity)
                     }
-                    .disabled(takes.isEmpty)
+                    .disabled(takes.isEmpty || savingSingle)
+                    Text(takes.count > 1
+                         ? "Stitch & save to phone: joins the takes under the parent video (no Auto-Cut), then saves the joined video to Photos."
+                         : "One take is not sent: it is saved to Photos and stays in your takes.")
+                        .font(.caption2).foregroundStyle(.secondary)
                 }
             }
             .navigationTitle("Confirm your takes")
             .toolbar {
                 ToolbarItem(placement: .topBarLeading) { Button("Record more", action: recordMore) }
                 ToolbarItem(placement: .topBarTrailing) { EditButton() }
+            }
+            .alert("Save to phone", isPresented: Binding(get: { notice != nil }, set: { if !$0 { notice = nil } })) {
+                Button("OK", role: .cancel) {}
+            } message: {
+                Text(notice ?? "")
             }
             .onAppear { if originalOrder.isEmpty { originalOrder = takes } }
             // The player lives in its own view with its own state. Before 1.7.5 a new AVPlayer was created every
@@ -294,13 +322,21 @@ struct Recorder: View {
         .fullScreenCover(isPresented: $reviewing) {
             TakeReview(takes: $camera.takes, durations: camera.takeDurations, sizes: camera.takeSizes,
                        infos: camera.takeInfo,
-                       submit: { autoExport in
+                       submit: { mode in
                            // Hand the takes to the background uploader and leave the camera. Upload, stitching
-                           // and Auto-Cut carry on without this screen.
-                           if camera.handOff(to: server, autoExport: autoExport) {
+                           // and (for Submit & Cut) Auto-Cut + export carry on without this screen.
+                           if camera.handOff(to: server, autoExport: true, mode: mode) {
                                exiting = true
                                reviewing = false
                                DispatchQueue.main.asyncAfter(deadline: .now() + 0.4) { dismiss() }
+                           }
+                       },
+                       saveSingle: { url in
+                           do {
+                               try await PhotoSaver.save(url)
+                               return "Saved to Photos. The take is still in your takes."
+                           } catch {
+                               return "Could not save to Photos. \(error.localizedDescription)"
                            }
                        },
                        recordMore: { reviewing = false },

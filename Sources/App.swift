@@ -84,10 +84,11 @@ struct Home: View {
             .onChange(of: scenePhase) { _, phase in
                 if phase == .active { uploader.resumeIfNeeded(server: url) }
             }
-            .confirmationDialog("Delete the takes that could not be sent?", isPresented: $confirmDiscard,
-                                titleVisibility: .visible) {
-                Button("Delete takes", role: .destructive) { uploader.discard() }
-                Button("Keep them", role: .cancel) {}
+            .confirmationDialog(uploader.savingStage ? "Skip saving the joined video to Photos? It stays on your server."
+                                                     : "Delete the takes that could not be sent?",
+                                isPresented: $confirmDiscard, titleVisibility: .visible) {
+                Button(uploader.savingStage ? "Skip saving" : "Delete takes", role: .destructive) { uploader.discard() }
+                Button(uploader.savingStage ? "Keep it" : "Keep them", role: .cancel) {}
             }
         } else {
             Form {
@@ -130,7 +131,7 @@ struct UploadBanner: View {
                 if uploader.phase == .failed {
                     HStack(spacing: 16) {
                         Button("Retry", action: retry).bold()
-                        Button("Delete takes", role: .destructive, action: discard)
+                        Button(uploader.savingStage ? "Skip saving" : "Delete takes", role: .destructive, action: discard)
                     }
                     .font(.footnote)
                 }

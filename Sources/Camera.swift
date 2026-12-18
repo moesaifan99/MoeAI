@@ -930,9 +930,9 @@ final class Camera: NSObject, ObservableObject, AVCaptureFileOutputRecordingDele
 
     /// Hands the takes to the background uploader and clears them from the recorder. The camera screen can
     /// close right away: sending and stitching carry on without it. Returns false (and says why) if it could not.
-    func handOff(to server: URL, autoExport: Bool) -> Bool {
+    func handOff(to server: URL, autoExport: Bool, mode: SubmitMode = .cut) -> Bool {
         guard !takes.isEmpty else { status = "Record at least one take first."; return false }
-        guard Uploader.shared.submit(files: takes, server: server, autoExport: autoExport) else {
+        guard Uploader.shared.submit(files: takes, server: server, autoExport: autoExport, mode: mode) else {
             status = Uploader.shared.isBusy
                 ? "The previous batch is still sending. Wait for it to finish (see the bar on the home screen)."
                 : "Could not prepare the takes for sending."

@@ -249,18 +249,66 @@ enum Server {
         }
     }
 
+    // MARK: - Parent video (take group)
+
+    /// Creates the parent "Recording" item on the server, exactly like the CutAI web app does before it
+    /// uploads camera takes. Every take is attached to it, and the join then replaces it with the stitched
+    /// parent video.
+    static func createTakeGroup(server: URL) async throws -> String {
+        var attempt = 0
+        while true {
+            attempt += 1
+            do {
+                let (code, reply) = try await call(server, "api/take-group", timeout: 30)
+                if code == 200, let group = reply["group"] as? [String: Any], let id = group["id"] as? String { return id }
+                if retryable(code) { throw Transient(message(reply, code)) }
+                throw FatalFailure(message(reply, code))
+            } catch let fatal as FatalFailure {
+                throw fatal
+            } catch {
+                if attempt >= 4 { throw error }
+                try await Task.sleep(nanoseconds: UInt64(attempt) * 2_000_000_000)
+            }
+        }
+    }
+
+    /// Puts one uploaded take under the parent, with the number it has in the order you arranged.
+    /// Returns false when the parent is gone (the stitch then simply makes a new parent by itself).
+    static func attachTake(server: URL, group: String, clip: String, number: Int) async throws -> Bool {
+        var attempt = 0
+        while true {
+            attempt += 1
+            do {
+                let (code, reply) = try await call(server, "api/take-group/\(group)/attach",
+                                                   json: ["clip_id": clip, "take_number": number], timeout: 30)
+                if code == 200 { return true }
+                if code == 404 || code == 409 { return false }
+                if retryable(code) { throw Transient(message(reply, code)) }
+                throw FatalFailure(message(reply, code))
+            } catch let fatal as FatalFailure {
+                throw fatal
+            } catch {
+                if attempt >= 4 { throw error }
+                try await Task.sleep(nanoseconds: UInt64(attempt) * 2_000_000_000)
+            }
+        }
+    }
+
     // MARK: - Stitching
 
-    /// Asks the server to join the takes in the given order and run Auto-Cut. It runs as a server job, so
-    /// this returns as soon as the job has started.
-    static func startCombine(server: URL, ids: [String], autoExport: Bool) async throws -> String {
+    /// Asks the server to join the takes in the given order. It runs as a server job, so this returns as
+    /// soon as the job has started.
+    /// - Parameters:
+    ///   - autoPipeline: true = "Submit & Cut" (Auto-Cut runs on the joined video, with export when
+    ///     `autoExport` is on). false = "Stitch & save to phone" (only the join; no Auto-Cut).
+    static func startCombine(server: URL, ids: [String], autoPipeline: Bool, autoExport: Bool) async throws -> String {
         var attempt = 0
         while true {
             attempt += 1
             do {
                 let (code, reply) = try await call(server, "api/combine", json: [
-                    "ids": ids, "opts": [String: Any](), "auto_pipeline": true,
-                    "auto_export": autoExport, "delete_takes": false
+                    "ids": ids, "opts": [String: Any](), "auto_pipeline": autoPipeline,
+                    "auto_export": autoPipeline && autoExport, "delete_takes": false
                 ], timeout: 60)
                 if code == 200, let job = reply["job"] as? String { return job }
                 if retryable(code) { throw Transient(message(reply, code)) }
@@ -272,5 +320,118 @@ enum Server {
                 try await Task.sleep(nanoseconds: UInt64(attempt) * 2_000_000_000)
             }
         }
+    }
+
+    /// The joined video, as reported by a finished stitch job.
+    struct Stitched {
+        let id: String
+        let name: String
+        let size: Int64
+    }
+
+    /// Waits until a stitch job (started with `autoPipeline: false`) has produced the joined video.
+    /// `onTick` gets the server's own progress text. Network hiccups are ridden out; only a job that the
+    /// server reports as failed (or that it no longer knows) stops the wait.
+    static func waitForStitch(server: URL, job: String, onTick: @escaping @Sendable (Int, String) -> Void) async throws -> Stitched {
+        var misses = 0
+        while true {
+            try Task.checkCancellation()
+            try await Task.sleep(nanoseconds: 1_000_000_000)
+            var code = 0
+            var reply: [String: Any] = [:]
+            do {
+                (code, reply) = try await call(server, "api/job/\(job)", method: "GET", timeout: 20)
+            } catch is CancellationError {
+                throw CancellationError()
+            } catch {
+                misses += 1
+                if misses >= 60 { throw Failure("Lost the connection while the server was joining your takes.") }
+                continue
+            }
+            guard code == 200 else {
+                misses += 1
+                if misses >= 60 { throw Failure(message(reply, code)) }
+                continue
+            }
+            misses = 0
+            let status = reply["status"] as? String ?? ""
+            let progress = (reply["progress"] as? Int) ?? Int((reply["progress"] as? Double) ?? 0)
+            let text = reply["msg"] as? String ?? ""
+            if status == "done" {
+                guard let meta = reply["meta"] as? [String: Any], let id = meta["id"] as? String else {
+                    throw FatalFailure("The server finished, but did not return the joined video.")
+                }
+                let name = (meta["name"] as? String) ?? "Stitched video"
+                let size = (meta["size"] as? NSNumber)?.int64Value ?? 0
+                return Stitched(id: id, name: name, size: size)
+            }
+            if status == "error" {
+                if text == "Unknown job" { throw FatalFailure("The server no longer knows this stitch job.") }
+                throw FatalFailure(text.isEmpty ? "The server could not join the takes." : text)
+            }
+            onTick(progress, text)
+        }
+    }
+
+    // MARK: - Save to phone
+
+    /// Downloads the joined (uncut) video from the server into `destination`, in 4 MB ranged pieces so
+    /// a dropped connection only costs one piece. Starts over when `destination` is empty.
+    static func downloadStitched(server: URL, id: String, to destination: URL, expectedSize: Int64,
+                                 progress: @escaping @Sendable (Int64, Int64) -> Void) async throws {
+        let fm = FileManager.default
+        if !fm.fileExists(atPath: destination.path) { fm.createFile(atPath: destination.path, contents: nil) }
+        let handle = try FileHandle(forWritingTo: destination)
+        defer { try? handle.close() }
+        var have = Int64((try? destination.resourceValues(forKeys: [.fileSizeKey]).fileSize) ?? 0)
+        var total = expectedSize
+        let piece: Int64 = 4 * 1024 * 1024
+        var failures = 0
+        try handle.seek(toOffset: UInt64(have))
+
+        while total == 0 || have < total {
+            try Task.checkCancellation()
+            do {
+                let url = server.appendingPathComponent("api/source_file/\(id)")
+                var request = URLRequest(url: url, timeoutInterval: 90)
+                request.setValue("bytes=\(have)-\(have + piece - 1)", forHTTPHeaderField: "Range")
+                let (data, response) = try await session.data(for: request)
+                let code = (response as? HTTPURLResponse)?.statusCode ?? 0
+                if code == 416 { break }                                   // nothing left to read
+                guard code == 206 || code == 200 else {
+                    if retryable(code) { throw Transient("Server error \(code)") }
+                    throw FatalFailure("Server error \(code) while downloading the joined video.")
+                }
+                if code == 200 {
+                    // The server ignored the range and sent the whole file; take it as it is.
+                    try handle.truncate(atOffset: 0)
+                    try handle.seek(toOffset: 0)
+                    try handle.write(contentsOf: data)
+                    have = Int64(data.count)
+                    total = have
+                    progress(have, total)
+                    break
+                }
+                if let range = (response as? HTTPURLResponse)?.value(forHTTPHeaderField: "Content-Range"),
+                   let slash = range.lastIndex(of: "/"), let whole = Int64(range[range.index(after: slash)...]) {
+                    total = whole
+                }
+                try handle.write(contentsOf: data)
+                have += Int64(data.count)
+                failures = 0
+                progress(have, max(total, have))
+                if data.isEmpty { break }
+            } catch let fatal as FatalFailure {
+                throw fatal
+            } catch is CancellationError {
+                throw CancellationError()
+            } catch {
+                failures += 1
+                if failures >= 8 { throw Failure("Connection problem while downloading: \(error.localizedDescription)") }
+                try await Task.sleep(nanoseconds: UInt64(min(failures, 5)) * 1_000_000_000)
+            }
+        }
+        guard have > 0 else { throw Failure("The joined video came back empty.") }
+        if total > 0 && have < total { throw Failure("The joined video download was cut short.") }
     }
 }
