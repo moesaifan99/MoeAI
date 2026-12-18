@@ -338,6 +338,14 @@ final class Camera: NSObject, ObservableObject, AVCaptureFileOutputRecordingDele
         guard let (chosenDevice, chosenFormat) = picked else { return false }
 
         if device !== chosenDevice {
+            // A torch belongs to the old physical device. Turn it off before replacing the input.
+            if let oldDevice = device, oldDevice.hasTorch,
+               (try? oldDevice.lockForConfiguration()) != nil {
+                if oldDevice.isTorchModeSupported(.off) { oldDevice.torchMode = .off }
+                oldDevice.unlockForConfiguration()
+            }
+            flashQ = false
+            DispatchQueue.main.async { self.flash = false }
             do { try swapVideoInput(to: chosenDevice) } catch {
                 say(error.localizedDescription)
                 return false
@@ -492,8 +500,10 @@ final class Camera: NSObject, ObservableObject, AVCaptureFileOutputRecordingDele
         }
     }
 
-    /// Simple, predictable continuous torch. Flash never locks or manually blends white balance:
-    /// the camera's continuous auto white balance remains in charge while the torch is on.
+    /// Safest possible torch control. Avoid setTorchModeOn(level:) entirely:
+    /// some devices / iOS builds report an unusable maximum level during camera transitions,
+    /// and passing an invalid level can terminate the app at the AVFoundation boundary.
+    /// The hardware-managed .on mode lets iOS choose a valid intensity.
     private func applyTorch() {
         guard let dev = device, dev.hasTorch else {
             flashQ = false
@@ -509,7 +519,8 @@ final class Camera: NSObject, ObservableObject, AVCaptureFileOutputRecordingDele
             defer { dev.unlockForConfiguration() }
 
             if flashQ {
-                guard dev.position == .back,
+                guard session.isRunning,
+                      dev.position == .back,
                       dev.isTorchAvailable,
                       dev.isTorchModeSupported(.on) else {
                     flashQ = false
@@ -517,25 +528,16 @@ final class Camera: NSObject, ObservableObject, AVCaptureFileOutputRecordingDele
                     DispatchQueue.main.async { self.flash = false }
                     return
                 }
-
-                // A steady, moderate output avoids aggressive light pumping as focus distance changes.
-                let level = min(max(AVCaptureDevice.maxAvailableTorchLevel * 0.75, 0.05),
-                                AVCaptureDevice.maxAvailableTorchLevel)
-                try dev.setTorchModeOn(level: level)
-                let bias = min(max(-0.2, dev.minExposureTargetBias), dev.maxExposureTargetBias)
-                dev.setExposureTargetBias(bias, completionHandler: nil)
+                // No manual intensity, exposure bias, or white-balance writes.
+                dev.torchMode = .on
             } else {
                 if dev.isTorchModeSupported(.off) { dev.torchMode = .off }
-                dev.setExposureTargetBias(0, completionHandler: nil)
-                // Deliberately do not change whiteBalanceMode here. Continuous auto white balance
-                // is left untouched throughout the flash lifecycle.
             }
         } catch {
             flashQ = false
-            if dev.isTorchModeSupported(.off) { dev.torchMode = .off }
             DispatchQueue.main.async {
                 self.flash = false
-                self.status = "Flash could not be enabled: \(error.localizedDescription)"
+                self.status = "Flash unavailable: \\(error.localizedDescription)"
             }
         }
     }
@@ -822,30 +824,37 @@ final class Camera: NSObject, ObservableObject, AVCaptureFileOutputRecordingDele
     }
 
     func toggleFlash() {
-        guard canFlash else { return }
+        // All hardware access and state transitions happen on the camera's serial queue.
         queue.async {
-            guard let dev = self.device,
+            guard self.session.isRunning,
+                  let dev = self.device,
                   dev.position == .back,
                   dev.hasTorch else {
                 self.flashQ = false
-                DispatchQueue.main.async { self.flash = false }
-                return
-            }
-
-            if !self.flashQ && (!dev.isTorchAvailable || !dev.isTorchModeSupported(.on)) {
                 DispatchQueue.main.async {
                     self.flash = false
-                    self.status = "Flash is temporarily unavailable. Try again in a moment."
+                    self.status = "Flash is unavailable while this camera is active."
                 }
                 return
             }
 
-            self.flashQ.toggle()
+            let turnOn = !self.flashQ
+            if turnOn {
+                guard dev.isTorchAvailable, dev.isTorchModeSupported(.on) else {
+                    DispatchQueue.main.async {
+                        self.flash = false
+                        self.status = "Flash is temporarily unavailable. Try again in a moment."
+                    }
+                    return
+                }
+            }
+
+            self.flashQ = turnOn
             self.applyTorch()
-            let enabled = self.flashQ
+            let actualState = self.flashQ
             DispatchQueue.main.async {
-                self.flash = enabled
-                if enabled { self.status = "" }
+                self.flash = actualState
+                if actualState { self.status = "" }
             }
         }
     }

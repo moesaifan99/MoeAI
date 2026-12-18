@@ -64,3 +64,10 @@ Device hardware determines which resolution/frame-rate combinations and which le
 - Replaced distance-reactive flash pulsing with a fixed, moderate torch level to avoid repeated hardware changes while focusing or changing lenses.
 - Hardened flash state handling and ensure the torch is switched off when preview is paused or the camera is stopped.
 - Kept continuous autofocus/exposure tracking and short maximum exposure targets to reduce motion blur during fast camera movement.
+
+
+## 1.9.1
+- Replaced level-based torch activation with AVFoundation's hardware-managed `.on` mode.
+- Removed manual torch intensity and exposure-bias writes from flash activation.
+- Serialized flash state changes on the camera queue and guarded against inactive sessions, front cameras, and unavailable torch hardware.
+- Turns the previous device's torch off before swapping camera inputs.
