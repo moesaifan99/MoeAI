@@ -49,11 +49,17 @@ struct Home: View {
     @State private var draft = ""
     @State private var recording = false
     @State private var reload = UUID()
+    @State private var confirmDiscard = false
+    @ObservedObject private var uploader = Uploader.shared
+    @Environment(\.scenePhase) private var scenePhase
 
     var body: some View {
         if let url = URL(string: server), url.scheme == "https" {
             VStack(spacing: 0) {
                 Web(url: url).id(reload)
+                UploadBanner(uploader: uploader,
+                             retry: { uploader.retry(server: url) },
+                             discard: { confirmDiscard = true })
                 HStack {
                     HStack(spacing: 8) {
                         Button("Server") { draft = server; server = "" }
@@ -71,7 +77,18 @@ struct Home: View {
             }) {
                 Recorder(server: url)
             }
-            .onAppear { AudioRouteBridge.prepare() }
+            .onAppear {
+                AudioRouteBridge.prepare()
+                uploader.resumeIfNeeded(server: url)
+            }
+            .onChange(of: scenePhase) { _, phase in
+                if phase == .active { uploader.resumeIfNeeded(server: url) }
+            }
+            .confirmationDialog("Delete the takes that could not be sent?", isPresented: $confirmDiscard,
+                                titleVisibility: .visible) {
+                Button("Delete takes", role: .destructive) { uploader.discard() }
+                Button("Keep them", role: .cancel) {}
+            }
         } else {
             Form {
                 TextField("https://your-pc.tailnet.ts.net", text: $draft)
@@ -93,4 +110,34 @@ struct Web: UIViewRepresentable {
         return view
     }
     func updateUIView(_ view: WKWebView, context: Context) {}
+}
+
+/// Progress of the background upload, shown on the home screen after you leave the camera.
+struct UploadBanner: View {
+    @ObservedObject var uploader: Uploader
+    let retry: () -> Void
+    let discard: () -> Void
+
+    var body: some View {
+        if uploader.phase != .idle {
+            VStack(alignment: .leading, spacing: 6) {
+                Text(uploader.message)
+                    .font(.footnote.weight(.semibold))
+                    .fixedSize(horizontal: false, vertical: true)
+                if uploader.phase == .uploading {
+                    ProgressView(value: uploader.fraction)
+                }
+                if uploader.phase == .failed {
+                    HStack(spacing: 16) {
+                        Button("Retry", action: retry).bold()
+                        Button("Delete takes", role: .destructive, action: discard)
+                    }
+                    .font(.footnote)
+                }
+            }
+            .padding(.horizontal, 16).padding(.vertical, 10)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .background(Color(.secondarySystemBackground))
+        }
+    }
 }

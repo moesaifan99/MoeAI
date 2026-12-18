@@ -926,56 +926,26 @@ final class Camera: NSObject, ObservableObject, AVCaptureFileOutputRecordingDele
 
     func say(_ text: String) { DispatchQueue.main.async { self.status = text } }
 
-    // MARK: - Upload (unchanged behavior)
+    // MARK: - Submit
 
-    @MainActor
-    func upload(to server: URL, autoExport: Bool) async {
-        busy = true
-        defer { busy = false; loadTakes() }
-        do {
-            let files = takes
-            guard !files.isEmpty else { throw Failure("Record at least one take first.") }
-            var ids: [String] = []
-            for (i, file) in files.enumerated() {
-                status = "Uploading take \(i + 1) of \(files.count)…"
-                let id = try await Server.upload(server, file)
-                ids.append(id)
-            }
-            if ids.count == 1 {
-                status = "Starting Auto-Cut…"
-                _ = try await Server.json(server, "api/clip/\(ids[0])/pipeline",
-                                          ["opts": [String: Any](), "auto_export": autoExport])
-                for file in files { try? FileManager.default.removeItem(at: file) }
-                takes.removeAll()
-                status = autoExport ? "Uploaded. Auto-Cut and export started." : "Uploaded. Auto-Cut started (export not requested)."
-            } else {
-                status = "Submitting \(ids.count) takes in your selected order…"
-                let reply = try await Server.json(server, "api/combine", [
-                    "ids": ids, "opts": [String: Any](), "auto_pipeline": true,
-                    "auto_export": autoExport, "delete_takes": false
-                ])
-                guard let job = reply["job"] as? String else {
-                    throw Failure((reply["error"] as? String) ?? "CutAI did not start stitching your takes.")
-                }
-                for file in files { try? FileManager.default.removeItem(at: file) }
-                takes.removeAll()
-                status = "Stitching takes and starting Auto-Cut…"
-                var finished = false
-                for _ in 0..<900 {
-                    let state = try await Server.get(server, "api/job/\(job)")
-                    let jobStatus = state["status"] as? String ?? ""
-                    if jobStatus == "done" { finished = true; break }
-                    if jobStatus == "error" {
-                        throw Failure((state["msg"] as? String) ?? "CutAI could not process the takes.")
-                    }
-                    if let message = state["msg"] as? String, !message.isEmpty { status = message }
-                    try await Task.sleep(nanoseconds: 2_000_000_000)
-                }
-                if !finished { throw Failure("The server is still processing your takes. Check the CutAI queue before submitting again.") }
-                status = autoExport ? "All takes stitched. Auto-Cut and export completed." : "All takes stitched. Auto-Cut completed (no export requested)."
-            }
-        } catch {
-            status = "Submit stopped: \(error.localizedDescription)"
+    /// Hands the takes to the background uploader and clears them from the recorder. The camera screen can
+    /// close right away: sending and stitching carry on without it. Returns false (and says why) if it could not.
+    func handOff(to server: URL, autoExport: Bool) -> Bool {
+        guard !takes.isEmpty else { status = "Record at least one take first."; return false }
+        guard Uploader.shared.submit(files: takes, server: server, autoExport: autoExport) else {
+            status = Uploader.shared.isBusy
+                ? "The previous batch is still sending. Wait for it to finish (see the bar on the home screen)."
+                : "Could not prepare the takes for sending."
+            return false
         }
+        takes.removeAll()
+        takeDurations.removeAll()
+        takeSizes.removeAll()
+        takeInfo.removeAll()
+        thumbnail = nil
+        thumbnailSource = nil
+        status = ""
+        loadTakes()      // the files now live in the Uploading folder, so the recorder starts empty
+        return true
     }
 }

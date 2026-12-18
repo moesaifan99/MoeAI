@@ -94,7 +94,7 @@ struct TakeReview: View {
                     .onMove { takes.move(fromOffsets: $0, toOffset: $1) }
                 }
                 Section {
-                    Text("Your takes will be uploaded in the order shown. Choose whether CutAI should export the result after Auto-Cut.")
+                    Text("Your takes are sent in the order shown. The camera closes and sending carries on in the background; your CutAI server does the rest. Choose whether it should export after Auto-Cut.")
                         .font(.footnote).foregroundStyle(.secondary)
                     Button { submit(true) } label: {
                         Label("Submit takes · Auto-Cut + Export", systemImage: "scissors")
@@ -260,6 +260,7 @@ struct Recorder: View {
     @State private var dialOpen = false
     @State private var dialHide: DispatchWorkItem?
     @State private var flipTurns = 0
+    @State private var exiting = false
 
     var body: some View {
         ZStack {
@@ -294,15 +295,20 @@ struct Recorder: View {
             TakeReview(takes: $camera.takes, durations: camera.takeDurations, sizes: camera.takeSizes,
                        infos: camera.takeInfo,
                        submit: { autoExport in
-                           reviewing = false
-                           Task { await camera.upload(to: server, autoExport: autoExport) }
+                           // Hand the takes to the background uploader and leave the camera. Upload, stitching
+                           // and Auto-Cut carry on without this screen.
+                           if camera.handOff(to: server, autoExport: autoExport) {
+                               exiting = true
+                               reviewing = false
+                               DispatchQueue.main.asyncAfter(deadline: .now() + 0.4) { dismiss() }
+                           }
                        },
                        recordMore: { reviewing = false },
                        delete: { camera.removeTake($0) })
         }
-        .onChange(of: reviewing) { _, isReviewing in camera.setPreviewActive(!isReviewing) }
+        .onChange(of: reviewing) { _, isReviewing in if !exiting { camera.setPreviewActive(!isReviewing) } }
         .onAppear { camera.start(); UIApplication.shared.isIdleTimerDisabled = true }
-        .onDisappear { camera.stop(); UIApplication.shared.isIdleTimerDisabled = false }
+        .onDisappear { camera.stop(); UIApplication.shared.isIdleTimerDisabled = Uploader.shared.isBusy }
         .onReceive(NotificationCenter.default.publisher(for: AVAudioSession.routeChangeNotification)) { _ in camera.refresh() }
     }
 
