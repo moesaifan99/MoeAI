@@ -27,6 +27,7 @@ final class Camera: NSObject, ObservableObject, AVCaptureFileOutputRecordingDele
     private var wantedQuality = "4K"
     private var wantedFPS = 30
     private var position: AVCaptureDevice.Position = .back   // back or front camera (queue)
+    private var formatEpoch = 0                // bumped on every format / lens change (for the second refocus)
     private var focusKickGen = 0               // newest "refocus" request; older ones cancel themselves
     private var adjustingSince: Date?          // when autofocus started hunting (watchdog)
     private var lastKickAt = Date.distantPast
@@ -408,10 +409,24 @@ final class Camera: NSObject, ObservableObject, AVCaptureFileOutputRecordingDele
 
         applyTorch()
         applyOutputSettings(is4K: is4K, fps: actualFPS)
+        // 1.7.7: the focus settings above were written in the SAME configuration block that switched the
+        // format, and a format switch restarts the sensor, which can drop them (the lens then stayed parked
+        // at a near position and everything far away was blurry after changing spec). Write them again now
+        // that the new format is committed.
+        if (try? dev.lockForConfiguration()) != nil {
+            configureFocus(dev)
+            dev.unlockForConfiguration()
+        }
         // A new format, lens or camera restarts the sensor and the lens can stay parked where it was (the
-        // readout stuck at "lens 1.00" with a soft picture). Always refocus once the new setup is running,
-        // so every resolution / fps / camera combination comes up sharp without touching anything.
-        kickFocus(after: 0.3)
+        // readout stuck at a near lens position with a soft picture). Refocus once the sensor is streaming
+        // again, and once more a few seconds later in case the first scan ran while it was still restarting.
+        formatEpoch += 1
+        let epoch = formatEpoch
+        kickFocus(after: 0.6)
+        queue.asyncAfter(deadline: .now() + 3.5) { [weak self] in
+            guard let self, self.formatEpoch == epoch, !self.isRecordingFlag else { return }
+            self.kickFocus()
+        }
 
         let size = dims(dev.activeFormat)
         let front = position == .front
@@ -683,13 +698,23 @@ final class Camera: NSObject, ObservableObject, AVCaptureFileOutputRecordingDele
         }
     }
 
-    /// Waits until the one-shot focus has settled (at most about 2 s), then returns to continuous autofocus.
-    private func finishKick(gen: Int, tries: Int) {
+    /// Waits until the one-shot focus has settled (at most about 2.5 s), then returns to continuous autofocus.
+    /// Right after a format change the scan can start a moment late: when it has not been seen to start yet,
+    /// wait up to about 1 s for it instead of switching back to continuous autofocus (which cancelled it).
+    private func finishKick(gen: Int, tries: Int, sawScan: Bool = false) {
         queue.asyncAfter(deadline: .now() + 0.15) { [weak self] in
             guard let self, gen == self.focusKickGen, let dev = self.device else { return }
-            if dev.isAdjustingFocus && tries < 13 && !self.isRecordingFlag {
-                self.finishKick(gen: gen, tries: tries + 1)
-                return
+            let adjusting = dev.isAdjustingFocus
+            let seen = sawScan || adjusting
+            if !self.isRecordingFlag {
+                if adjusting && tries < 17 {
+                    self.finishKick(gen: gen, tries: tries + 1, sawScan: true)
+                    return
+                }
+                if !seen && tries < 7 {
+                    self.finishKick(gen: gen, tries: tries + 1, sawScan: false)
+                    return
+                }
             }
             if (try? dev.lockForConfiguration()) != nil {
                 self.configureFocus(dev)
@@ -703,12 +728,14 @@ final class Camera: NSObject, ObservableObject, AVCaptureFileOutputRecordingDele
     func setQuality(_ value: String) {
         guard !recording, value != quality else { return }
         quality = value
+        if status.hasPrefix("Saved") { status = "" }   // that line described the LAST TAKE, not the new setting
         requestSettings()
     }
 
     func setFPS(_ value: Int) {
         guard !recording, value != fps else { return }
         fps = value
+        if status.hasPrefix("Saved") { status = "" }   // that line described the LAST TAKE, not the new setting
         requestSettings()
     }
 

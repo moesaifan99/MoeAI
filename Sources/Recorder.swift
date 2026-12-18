@@ -499,6 +499,9 @@ struct Recorder: View {
                     .transition(.opacity)
             }
         }
+        // Full width first: the flip button is pinned to the screen edge, not to the (narrower) lens strip
+        // (when the 0.5 lens is missing the strip got narrow and the flip button sat on top of the "2").
+        .frame(maxWidth: .infinity)
         .frame(height: 114, alignment: .bottom)
         .overlay(alignment: .bottomTrailing) { flipButton }
     }
