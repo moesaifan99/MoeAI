@@ -9,7 +9,7 @@ targets:
     sources: [Sources]
     settings:
       base:
-        MARKETING_VERSION: "1.2.0"
+        MARKETING_VERSION: "1.0.5"
         CURRENT_PROJECT_VERSION: "1"
     info:
       path: Info.plist

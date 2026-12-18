@@ -317,12 +317,25 @@ struct Recorder: View {
 
     @ViewBuilder private var formatPill: some View {
         if !camera.formatLine.isEmpty {
-            HStack(spacing: 6) {
-                Image(systemName: "checkmark.circle").font(.system(size: 11, weight: .semibold)).foregroundColor(.green)
-                Text(camera.formatLine).font(.system(size: 11, weight: .bold)).foregroundColor(.white)
+            VStack(spacing: 6) {
+                // Tap to show or hide the live lens / autofocus readout.
+                Button { camera.showFocusInfo.toggle() } label: {
+                    HStack(spacing: 6) {
+                        Image(systemName: "checkmark.circle").font(.system(size: 11, weight: .semibold)).foregroundColor(.green)
+                        Text(camera.formatLine).font(.system(size: 11, weight: .bold)).foregroundColor(.white)
+                    }
+                    .padding(.horizontal, 12).padding(.vertical, 6)
+                    .background(glassFill, in: Capsule())
+                }
+                .buttonStyle(.plain)
+                if camera.showFocusInfo && !camera.focusInfo.isEmpty {
+                    Text(camera.focusInfo)
+                        .font(.system(size: 10, weight: .semibold).monospacedDigit())
+                        .foregroundColor(cutaiYellow)
+                        .padding(.horizontal, 10).padding(.vertical, 4)
+                        .background(glassFill, in: Capsule())
+                }
             }
-            .padding(.horizontal, 12).padding(.vertical, 6)
-            .background(glassFill, in: Capsule())
         }
     }
 

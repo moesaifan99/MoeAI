@@ -17,6 +17,10 @@ final class Camera: NSObject, ObservableObject, AVCaptureFileOutputRecordingDele
     private var codecName = "HEVC"
     private var requestedFocusPoint = CGPoint(x: 0.5, y: 0.5)
     private var lastPrimaryConstituentID: String?
+    private var focusGeneration = 0            // cancels stale "wait for focus" loops
+    private var zoomGeneration = 0             // cancels stale "zoom settled" refocus checks
+    private var lastScanAt = Date.distantPast  // rate limit for automatic refocus scans
+    private var isRecordingFlag = false        // recording state readable from `queue`
 
     // Owned by the main thread.
     private var recordingStartedAt: Date?
@@ -43,6 +47,8 @@ final class Camera: NSObject, ObservableObject, AVCaptureFileOutputRecordingDele
     @Published var stops: [CGFloat] = [1.0]
     @Published var macroActive = false
     @Published var formatLine = ""
+    @Published var focusInfo = ""                 // live lens / autofocus diagnostics
+    @Published var showFocusInfo = false          // tap the format pill to show it
     @Published var thumbnail: UIImage?
     @Published var elapsedSeconds: TimeInterval = 0
     @Published var takeDurations: [URL: TimeInterval] = [:]
@@ -172,6 +178,14 @@ final class Camera: NSObject, ObservableObject, AVCaptureFileOutputRecordingDele
         let videoRange = OSType(kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange)
         let fullRange = OSType(kCVPixelFormatType_420YpCbCr8BiPlanarFullRange)
         if pixel == videoRange || pixel == fullRange { s += 100 }   // 8-bit SDR, safest for the CutAI server
+        // Autofocus hardware matters most for close-ups: phase detection is fast and works at macro
+        // distance, contrast-only autofocus hunts and often stays soft, "none" can never focus.
+        switch format.autoFocusSystem {
+        case .phaseDetection: s += 1000
+        case .contrastDetection: s += 400
+        default: break
+        }
+        if format.isVideoStabilizationModeSupported(.standard) { s += 20 }
         s += Double(format.videoMaxZoomFactor) / 1000                                 // more zoom headroom = bigger sensor readout
         return s
     }
@@ -280,6 +294,7 @@ final class Camera: NSObject, ObservableObject, AVCaptureFileOutputRecordingDele
             }
 
             configureFocus(dev)
+            configureClarity(dev, fps: actualFPS)
 
             // Let iOS pick the lens by zoom, light and focus distance (this is what enables macro).
             if dev.isVirtualDevice {
@@ -327,8 +342,14 @@ final class Camera: NSObject, ObservableObject, AVCaptureFileOutputRecordingDele
         applyTorch()
         applyOutputSettings()
 
+        // Start every new format/lens setup with a clean full-scan autofocus.
+        queue.asyncAfter(deadline: .now() + 0.4) { [weak self] in
+            guard let self, !self.isRecordingFlag else { return }
+            self.scanFocus(at: self.requestedFocusPoint)
+        }
+
         let size = dims(dev.activeFormat)
-        let line = "\(size.0) × \(size.1)  ·  \(actualFPS) fps  ·  \(codecName)"
+        let line ="\(size.0) × \(size.1)  ·  \(actualFPS) fps  ·  \(codecName)"
         let finalStops = newStops
         let lowUI = minUI
         let highUI = maxUI
@@ -352,6 +373,11 @@ final class Camera: NSObject, ObservableObject, AVCaptureFileOutputRecordingDele
     /// HEVC with a high bitrate so the file keeps the detail the sensor captured.
     private func applyOutputSettings() {
         guard !output.isRecording, let connection = output.connection(with: .video) else { return }
+        // Standard stabilization steadies a hand-held phone with only a tiny crop.
+        if connection.isVideoStabilizationSupported {
+            let supported = device?.activeFormat.isVideoStabilizationModeSupported(.standard) ?? false
+            connection.preferredVideoStabilizationMode = supported ? .standard : .off
+        }
         let is4K = quality == "4K"
         let megabits: Int
         if fps >= 120 { megabits = is4K ? 120 : 50 }
@@ -383,48 +409,122 @@ final class Camera: NSObject, ObservableObject, AVCaptureFileOutputRecordingDele
     // MARK: - Focus
 
     /// Continuous autofocus across the whole frame, including very close range.
+    /// Call with the device locked for configuration.
     private func configureFocus(_ dev: AVCaptureDevice) {
         // Never constrain the lens to far focus: that breaks close-up and macro work.
         if dev.isAutoFocusRangeRestrictionSupported { dev.autoFocusRangeRestriction = .none }
+        // Smooth autofocus deliberately slows the lens down. Nice for film-style focus pulls, bad when
+        // you move close to something and want it sharp right away, so it stays off.
+        if dev.isSmoothAutoFocusSupported { dev.isSmoothAutoFocusEnabled = false }
         if dev.isFocusPointOfInterestSupported { dev.focusPointOfInterest = requestedFocusPoint }
         if dev.isFocusModeSupported(.continuousAutoFocus) { dev.focusMode = .continuousAutoFocus }
-        if dev.isSmoothAutoFocusSupported { dev.isSmoothAutoFocusEnabled = true }
         if dev.isExposurePointOfInterestSupported { dev.exposurePointOfInterest = requestedFocusPoint }
         if dev.isExposureModeSupported(.continuousAutoExposure) { dev.exposureMode = .continuousAutoExposure }
-        // The observer installed below only fires when subject-area monitoring is enabled.
+        // The observer installed in installObservers only fires when subject-area monitoring is on.
         dev.isSubjectAreaChangeMonitoringEnabled = true
     }
 
-    /// Tap to focus. Stays in continuous autofocus (never locks), centered on the tapped point.
-    func focus(at point: CGPoint) {
-        queue.async {
-            guard let dev = self.device else { return }
-            do {
-                try dev.lockForConfiguration()
-                defer { dev.unlockForConfiguration() }
-                let p = CGPoint(x: min(max(point.x, 0), 1), y: min(max(point.y, 0), 1))
-                self.requestedFocusPoint = p
-                if dev.isFocusPointOfInterestSupported { dev.focusPointOfInterest = p }
-                if dev.isFocusModeSupported(.continuousAutoFocus) { dev.focusMode = .continuousAutoFocus }
-                if dev.isSmoothAutoFocusSupported { dev.isSmoothAutoFocusEnabled = true }
-                if dev.isExposurePointOfInterestSupported { dev.exposurePointOfInterest = p }
-                if dev.isExposureModeSupported(.continuousAutoExposure) { dev.exposureMode = .continuousAutoExposure }
-                dev.isSubjectAreaChangeMonitoringEnabled = true
-            } catch { self.say("Could not focus camera: \(error.localizedDescription)") }
+    /// Keeps moving subjects and a moving camera crisp. Call with the device locked for configuration.
+    private func configureClarity(_ dev: AVCaptureDevice, fps: Int) {
+        // Low-light boost silently lowers the frame rate, which smears motion.
+        if dev.isLowLightBoostSupported { dev.automaticallyEnablesLowLightBoostWhenAvailable = false }
+        // Limit the shutter to 1/(2 x fps) (never slower than 1/60 s). Short exposures freeze motion;
+        // iOS raises the ISO instead of using a long, smeary exposure.
+        let format = dev.activeFormat
+        var shutter = CMTime(value: 1, timescale: CMTimeScale(max(fps * 2, 60)))
+        if CMTimeCompare(shutter, format.minExposureDuration) < 0 { shutter = format.minExposureDuration }
+        if CMTimeCompare(shutter, format.maxExposureDuration) > 0 { shutter = format.maxExposureDuration }
+        dev.activeMaxExposureDuration = shutter
+    }
+
+    /// One full-scan autofocus at `point`, then back to continuous autofocus. Runs on `queue`.
+    private func scanFocus(at point: CGPoint) {
+        guard let dev = device else { return }
+        let p = CGPoint(x: min(max(point.x, 0), 1), y: min(max(point.y, 0), 1))
+        requestedFocusPoint = p
+        focusGeneration += 1
+        let generation = focusGeneration
+        lastScanAt = Date()
+        do {
+            try dev.lockForConfiguration()
+            defer { dev.unlockForConfiguration() }
+            if dev.isAutoFocusRangeRestrictionSupported { dev.autoFocusRangeRestriction = .none }
+            if dev.isSmoothAutoFocusSupported { dev.isSmoothAutoFocusEnabled = false }
+            if dev.isFocusPointOfInterestSupported { dev.focusPointOfInterest = p }
+            if dev.isExposurePointOfInterestSupported { dev.exposurePointOfInterest = p }
+            if dev.isExposureModeSupported(.continuousAutoExposure) { dev.exposureMode = .continuousAutoExposure }
+            if dev.isFocusModeSupported(.autoFocus) { dev.focusMode = .autoFocus }
+            else if dev.isFocusModeSupported(.continuousAutoFocus) { dev.focusMode = .continuousAutoFocus }
+            dev.isSubjectAreaChangeMonitoringEnabled = true
+        } catch {
+            say("Could not focus camera: \(error.localizedDescription)")
+            return
+        }
+        awaitFocus(generation: generation, device: dev, sawAdjusting: false, step: 0)
+    }
+
+    /// Waits (on `queue`) for the one-shot scan to finish, then returns to continuous autofocus.
+    private func awaitFocus(generation: Int, device dev: AVCaptureDevice, sawAdjusting: Bool, step: Int) {
+        queue.asyncAfter(deadline: .now() + 0.08) { [weak self] in
+            guard let self, generation == self.focusGeneration, dev === self.device else { return }
+            let adjusting = dev.isAdjustingFocus
+            let seen = sawAdjusting || adjusting
+            // Done once the lens has moved and settled; give up after about 1.6 seconds.
+            if (seen && !adjusting && step >= 3) || step >= 20 {
+                self.returnToContinuousFocus(dev)
+            } else {
+                self.awaitFocus(generation: generation, device: dev, sawAdjusting: seen, step: step + 1)
+            }
         }
     }
 
-    /// Scene changed a lot: go back to autofocus on the whole frame.
+    private func returnToContinuousFocus(_ dev: AVCaptureDevice) {
+        guard (try? dev.lockForConfiguration()) != nil else { return }
+        defer { dev.unlockForConfiguration() }
+        if dev.isFocusPointOfInterestSupported { dev.focusPointOfInterest = requestedFocusPoint }
+        if dev.isFocusModeSupported(.continuousAutoFocus) { dev.focusMode = .continuousAutoFocus }
+    }
+
+    /// Tap to focus: a fresh full-scan autofocus at the tapped point, then continuous autofocus
+    /// keeps following it (it never stays locked).
+    func focus(at point: CGPoint) {
+        queue.async { self.scanFocus(at: point) }
+    }
+
+    /// Scene changed a lot after a tap-to-focus: go back to autofocus on the middle of the frame.
+    /// (While nothing was tapped, continuous autofocus already follows the scene, so we leave it alone.)
     private func resetFocus() {
         queue.async {
             guard let dev = self.device else { return }
-            do {
-                try dev.lockForConfiguration()
-                defer { dev.unlockForConfiguration() }
-                self.requestedFocusPoint = CGPoint(x: 0.5, y: 0.5)
-                self.configureFocus(dev)
-            } catch { }
+            let center = CGPoint(x: 0.5, y: 0.5)
+            let moved = abs(self.requestedFocusPoint.x - 0.5) > 0.01 || abs(self.requestedFocusPoint.y - 0.5) > 0.01
+            guard moved else { return }
+            if self.isRecordingFlag {
+                self.requestedFocusPoint = center
+                if (try? dev.lockForConfiguration()) != nil {
+                    self.configureFocus(dev)
+                    dev.unlockForConfiguration()
+                }
+            } else {
+                self.scanFocus(at: center)
+            }
         }
+    }
+
+    /// Short live readout of the lens in use and its autofocus state (tap the format pill to show it).
+    private func focusDescription(_ dev: AVCaptureDevice) -> String {
+        let active = dev.isVirtualDevice ? (dev.activePrimaryConstituent ?? dev) : dev
+        var lens = "Camera"
+        if active.deviceType == .builtInUltraWideCamera { lens = "Ultra Wide" }
+        else if active.deviceType == .builtInWideAngleCamera { lens = "Main" }
+        else if active.deviceType == .builtInTelephotoCamera { lens = "Telephoto" }
+        var af = "no AF"
+        if dev.activeFormat.autoFocusSystem == .phaseDetection { af = "phase AF" }
+        else if dev.activeFormat.autoFocusSystem == .contrastDetection { af = "contrast AF" }
+        let minFocus = active.minimumFocusDistance
+        let near = minFocus > 0 ? "closest \(minFocus) mm" : "closest ?"
+        let position = String(format: "%.2f", Double(dev.lensPosition))
+        return "\(lens) · \(af) · \(near) · lens \(position)" + (dev.isAdjustingFocus ? " · focusing" : "")
     }
 
     // MARK: - Zoom
@@ -444,12 +544,15 @@ final class Camera: NSObject, ObservableObject, AVCaptureFileOutputRecordingDele
                 if dev.isRampingVideoZoom { dev.cancelVideoZoomRamp() }
                 if ramp { dev.ramp(toVideoZoomFactor: factor, withRate: 5.0) }
                 else { dev.videoZoomFactor = factor }
-                // Zoom/lens transitions can leave a virtual camera briefly soft. Re-arm
-                // continuous AF at the last selected focus point after every zoom change.
-                if dev.isFocusPointOfInterestSupported { dev.focusPointOfInterest = self.requestedFocusPoint }
-                if dev.isFocusModeSupported(.continuousAutoFocus) { dev.focusMode = .continuousAutoFocus }
-                if dev.isSmoothAutoFocusSupported { dev.isSmoothAutoFocusEnabled = true }
             } catch { self.say("Zoom unavailable: \(error.localizedDescription)") }
+            // Zoom and lens changes can leave a multi-lens camera briefly soft. Once the zoom has
+            // stopped moving, run one full autofocus scan (not while recording, it would be visible).
+            self.zoomGeneration += 1
+            let generation = self.zoomGeneration
+            self.queue.asyncAfter(deadline: .now() + 0.45) { [weak self] in
+                guard let self, generation == self.zoomGeneration, !self.isRecordingFlag else { return }
+                self.scanFocus(at: self.requestedFocusPoint)
+            }
         }
     }
 
@@ -479,23 +582,27 @@ final class Camera: NSObject, ObservableObject, AVCaptureFileOutputRecordingDele
 
     private func poll() {
         let displayedZoom = zoom
+        let wantInfo = showFocusInfo
         queue.async {
             guard let dev = self.device else { return }
             var macro = false
+            var lensChanged = false
             if dev.isVirtualDevice, let primary = dev.activePrimaryConstituent {
                 macro = primary.deviceType == .builtInUltraWideCamera && displayedZoom >= 0.98
                 // A virtual camera can change physical lenses without changing its input.
-                // Reconfigure AF when that happens so the newly active lens starts focusing.
+                // When that happens, run one fresh autofocus scan so the new lens snaps into focus.
                 if self.lastPrimaryConstituentID != primary.uniqueID {
+                    lensChanged = self.lastPrimaryConstituentID != nil
                     self.lastPrimaryConstituentID = primary.uniqueID
-                    if (try? dev.lockForConfiguration()) != nil {
-                        self.configureFocus(dev)
-                        dev.unlockForConfiguration()
-                    }
                 }
             }
+            if lensChanged, !self.isRecordingFlag, Date().timeIntervalSince(self.lastScanAt) > 2.0 {
+                self.scanFocus(at: self.requestedFocusPoint)
+            }
+            let info = wantInfo ? self.focusDescription(dev) : ""
             DispatchQueue.main.async {
                 if macro != self.macroActive { self.macroActive = macro }
+                if wantInfo, info != self.focusInfo { self.focusInfo = info }
             }
         }
     }
@@ -551,6 +658,7 @@ final class Camera: NSObject, ObservableObject, AVCaptureFileOutputRecordingDele
         recordingStartedAt = Date()
         elapsedSeconds = 0
         queue.async {
+            self.isRecordingFlag = true
             self.applyOutputSettings()
             self.output.connection(with: .video)?.videoRotationAngle = 90
             self.output.startRecording(to: url, recordingDelegate: self)
@@ -564,6 +672,7 @@ final class Camera: NSObject, ObservableObject, AVCaptureFileOutputRecordingDele
 
     func fileOutput(_ o: AVCaptureFileOutput, didFinishRecordingTo url: URL, from c: [AVCaptureConnection], error: Error?) {
         let failure = error?.localizedDescription
+        queue.async { self.isRecordingFlag = false }
         DispatchQueue.main.async {
             self.elapsedTimer?.invalidate()
             self.elapsedTimer = nil

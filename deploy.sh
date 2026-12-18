@@ -253,14 +253,43 @@ DIST="$REPO/dist"
 mkdir -p "$DIST"
 
 DOWNLOAD_TMP="$(mktemp -d "${TMPDIR:-/tmp}/moeai-ipa.XXXXXX")"
+mkdir -p "$DOWNLOAD_TMP/gh-out" "$DOWNLOAD_TMP/gh-tmp" "$DOWNLOAD_TMP/api-out"
+WIN_OUT="$(cygpath -w "$DOWNLOAD_TMP/gh-out")"
+WIN_TMP="$(cygpath -w "$DOWNLOAD_TMP/gh-tmp")"
+
+# Method 1: gh run download.
+# gh first saves a temporary .zip, then unpacks it. Under Git Bash its temp folder can resolve to
+# the drive root ("\"), and Windows answers "Access is denied". Point TEMP/TMP at a folder we own.
+download_with_gh() {
+  TEMP="$WIN_TMP" TMP="$WIN_TMP" TMPDIR="$WIN_TMP" \
+    gh run download "$RUN_ID" \
+      --repo "$REPO_SLUG" \
+      --name CutAI-ipa \
+      --dir "$WIN_OUT"
+}
+
+# Method 2 (fallback): fetch the artifact ZIP through the API and unpack it with PowerShell.
+# This never touches gh's temp-file logic.
+download_with_api() {
+  local artifact_id zip_file
+  artifact_id="$(gh api "repos/$REPO_SLUG/actions/runs/$RUN_ID/artifacts" \
+    --jq '[.artifacts[] | select(.name == "CutAI-ipa" and (.expired | not))][0].id // empty')" || return 1
+  [[ -n "$artifact_id" ]] || return 1
+
+  zip_file="$DOWNLOAD_TMP/artifact.zip"
+  gh api "repos/$REPO_SLUG/actions/artifacts/$artifact_id/zip" > "$zip_file" || return 1
+
+  powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -Command \
+    "Expand-Archive -LiteralPath '$(cygpath -w "$zip_file")' -DestinationPath '$(cygpath -w "$DOWNLOAD_TMP/api-out")' -Force" \
+    || return 1
+}
 
 info "Downloading IPA artifact..."
 
-gh run download "$RUN_ID" \
-  --repo "$REPO_SLUG" \
-  --name CutAI-ipa \
-  --dir "$DOWNLOAD_TMP" \
-  || fail "Could not download IPA artifact."
+if ! download_with_gh; then
+  info "gh run download failed; trying the GitHub API instead..."
+  download_with_api || fail "Could not download IPA artifact."
+fi
 
 IPA="$(find "$DOWNLOAD_TMP" -type f -name '*.ipa' -print -quit)"
 
@@ -272,18 +301,109 @@ mv -f "$IPA" "$FINAL_IPA"
 
 info "IPA ready: $FINAL_IPA"
 
-printf '\nThe IPA is unsigned. Open it in Sideloadly, select your iPhone, and install.\n'
+printf '\nThe IPA is unsigned. Sideloadly signs it and installs it on your iPhone.\n'
 
-# Open the new IPA in Sideloadly (you still press Start).
+# Open the new IPA in Sideloadly, then press its Start button automatically.
 SIDELOADLY=""
-if [[ -n "${LOCALAPPDATA:-}" ]]; then
-  SIDELOADLY="$(cygpath -u "$LOCALAPPDATA")/Sideloadly/sideloadly.exe"
-fi
+for candidate in \
+  "${LOCALAPPDATA:+$(cygpath -u "$LOCALAPPDATA")/Sideloadly/sideloadly.exe}" \
+  "${PROGRAMFILES:+$(cygpath -u "$PROGRAMFILES")/Sideloadly/sideloadly.exe}"; do
+  if [[ -n "$candidate" && -x "$candidate" ]]; then
+    SIDELOADLY="$candidate"
+    break
+  fi
+done
 
-if [[ -n "$SIDELOADLY" && -x "$SIDELOADLY" ]]; then
-  info "Opening $IPA_NAME in Sideloadly. Press Start to install."
+if [[ -n "$SIDELOADLY" ]]; then
+  info "Opening $IPA_NAME in Sideloadly..."
   "$SIDELOADLY" "$(cygpath -w "$FINAL_IPA")" >/dev/null 2>&1 &
   disown || true
+
+  # PowerShell UI Automation script: waits for the Sideloadly window, then invokes "Start".
+  START_PS1="$DOWNLOAD_TMP/sideloadly-start.ps1"
+  cat > "$START_PS1" <<'POWERSHELL'
+param(
+    [int]$TimeoutSeconds = 90,
+    [int]$SettleSeconds = 3
+)
+
+$ErrorActionPreference = "Stop"
+Add-Type -AssemblyName UIAutomationClient
+Add-Type -AssemblyName UIAutomationTypes
+
+function Find-StartButton {
+    $process = Get-Process sideloadly -ErrorAction SilentlyContinue |
+        Where-Object { $_.MainWindowHandle -ne 0 } |
+        Select-Object -First 1
+
+    if (-not $process) { return $null }
+
+    $window = [System.Windows.Automation.AutomationElement]::FromHandle(
+        $process.MainWindowHandle
+    )
+
+    $condition = New-Object System.Windows.Automation.AndCondition(
+        (New-Object System.Windows.Automation.PropertyCondition(
+            [System.Windows.Automation.AutomationElement]::ControlTypeProperty,
+            [System.Windows.Automation.ControlType]::Button
+        )),
+        (New-Object System.Windows.Automation.PropertyCondition(
+            [System.Windows.Automation.AutomationElement]::NameProperty,
+            "Start"
+        ))
+    )
+
+    return $window.FindFirst(
+        [System.Windows.Automation.TreeScope]::Descendants,
+        $condition
+    )
+}
+
+# Wait until Sideloadly has a window with an enabled Start button.
+$deadline = (Get-Date).AddSeconds($TimeoutSeconds)
+$button = $null
+
+while ((Get-Date) -lt $deadline) {
+    try { $button = Find-StartButton } catch { $button = $null }
+    if ($button -and $button.Current.IsEnabled) { break }
+    $button = $null
+    Start-Sleep -Milliseconds 500
+}
+
+if (-not $button) {
+    Write-Host "Start button not found."
+    exit 1
+}
+
+# Give Sideloadly a moment to finish loading the IPA, then look the button up again.
+Start-Sleep -Seconds $SettleSeconds
+try {
+    $fresh = Find-StartButton
+    if ($fresh) { $button = $fresh }
+} catch { }
+
+$pattern = $null
+
+if ($button.TryGetCurrentPattern(
+    [System.Windows.Automation.InvokePattern]::Pattern,
+    [ref]$pattern
+)) {
+    $pattern.Invoke()
+    Write-Host "SUCCESS: Sideloadly Start button invoked!"
+    exit 0
+} else {
+    Write-Host "Start found, but InvokePattern is unavailable."
+    exit 1
+}
+POWERSHELL
+
+  info "Waiting for Sideloadly, then pressing Start..."
+  if powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass \
+       -File "$(cygpath -w "$START_PS1")"; then
+    info "Sideloadly is installing. Enter your Apple ID password or 2FA code there if it asks."
+  else
+    info "Could not press Start automatically. Press Start in Sideloadly yourself."
+  fi
 else
   info "Sideloadly not found, open $IPA_NAME manually from dist."
 fi

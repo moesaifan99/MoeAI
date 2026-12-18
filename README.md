@@ -1,4 +1,4 @@
-# CutAI iOS 1.2.0
+# CutAI iOS 1.0.5
 
 
 This repository builds an unsigned iOS IPA with GitHub Actions. On Windows, use the separate `deploy.sh` script supplied alongside this project.
@@ -21,12 +21,13 @@ This repository builds an unsigned iOS IPA with GitHub Actions. On Windows, use 
 
 The GitHub Actions IPA is intentionally unsigned (`CODE_SIGNING_ALLOWED=NO`). Open `dist/CutAI.ipa` in Sideloadly, select the connected iPhone, and sideload it using the same Apple account and bundle ID used for the existing installation. Sideloadly performs the signing and installation step.
 
-Sideloadly's documented workflow is drag-and-drop plus account confirmation; this script does not automate Apple ID credentials, 2FA, or the final Sideloadly confirmation. Enable Sideloadly's automatic refresh option if desired.
+`deploy.sh` opens the IPA in Sideloadly and presses **Start** for you using Windows UI Automation. It does not handle Apple ID credentials or 2FA; enter those in Sideloadly if it asks. Enable Sideloadly's automatic refresh option if desired.
 
 ## Camera
 
 - **Quality:** the camera picks the exact resolution and frame rate you select (HD 1920×1080 or 4K 3840×2160 at 30/60/120), ranks the formats iOS offers, records HEVC at a high bitrate, and records SDR. After each take the saved file is read back and its real resolution, fps, codec and bitrate are shown on screen and in the review list.
-- **Focus:** continuous autofocus is on by default across the whole frame, including close range. Tap to focus keeps continuous autofocus at the tapped point and returns to full-frame autofocus when the scene changes. On iPhones with an ultra-wide lens the app uses the multi-lens camera so iOS can switch lenses for close-up focus (shown as **Auto macro**).
+- **Focus:** continuous autofocus is on across the whole frame, including close range, with smooth autofocus off so the lens reacts immediately. The format picker prefers phase-detection autofocus formats. After a zoom change, a lens switch, a tap, or a new format, the camera runs one full autofocus scan and then returns to continuous autofocus (never while recording). On iPhones with an ultra-wide lens the app uses the multi-lens camera so iOS can switch lenses for close-up focus (shown as **Auto macro**). Tap the green format pill at the top to show a live readout: active lens, autofocus type, closest focus distance and lens position.
+- **Motion clarity:** the shutter is capped at 1/(2 x fps) (never slower than 1/60 s), low-light boost is off so the frame rate never drops, and standard video stabilization is on.
 - **Zoom:** pinch with two fingers, tap the lens buttons (.5 / 1× / 2 / 5), or swipe on them (or tap the active one) to open the Apple-style zoom dial. The range follows what your iPhone and the selected format support.
 - Takes, review, reorder, delete and Submit & Cut work as before.
 
