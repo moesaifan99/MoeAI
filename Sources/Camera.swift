@@ -349,7 +349,7 @@ final class Camera: NSObject, ObservableObject, AVCaptureFileOutputRecordingDele
         }
 
         let size = dims(dev.activeFormat)
-        let line ="\(size.0) × \(size.1)  ·  \(actualFPS) fps  ·  \(codecName)"
+        let line = "\(size.0) × \(size.1)  ·  \(actualFPS) fps  ·  \(codecName)"
         let finalStops = newStops
         let lowUI = minUI
         let highUI = maxUI
