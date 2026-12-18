@@ -3,7 +3,7 @@ import WebKit
 import AVFoundation
 
 @main
-struct CutAIApp: App {
+struct MoeAIApp: App {
     var body: some Scene { WindowGroup { Home() } }
 }
 
@@ -30,7 +30,7 @@ final class AudioRouteBridge: NSObject, WKScriptMessageHandler {
                 ?? inputs.first(where: { externalTypes.contains($0.portType) })
             if let preferred { try session.setPreferredInput(preferred) }
         } catch {
-            print("CutAI audio route: \(error.localizedDescription)")
+            print("MoeAI audio route: \(error.localizedDescription)")
         }
     }
 
@@ -39,6 +39,10 @@ final class AudioRouteBridge: NSObject, WKScriptMessageHandler {
         Self.prepare()
     }
 }
+
+/// "1.6.0" from the app's Info.plist (MARKETING_VERSION in project.yml).
+private let appVersion: String =
+    (Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String) ?? "?"
 
 struct Home: View {
     @AppStorage("server") private var server = ""
@@ -51,11 +55,14 @@ struct Home: View {
             VStack(spacing: 0) {
                 Web(url: url).id(reload)
                 HStack {
-                    Button("Server") { draft = server; server = "" }
-                    Spacer()
+                    HStack(spacing: 8) {
+                        Button("Server") { draft = server; server = "" }
+                        Text("v\(appVersion)").font(.caption2).foregroundStyle(.secondary)
+                    }
+                    .frame(maxWidth: .infinity, alignment: .leading)
                     Button("● Record") { recording = true }.bold().tint(.red)
-                    Spacer()
                     Button("Reload") { reload = UUID() }
+                        .frame(maxWidth: .infinity, alignment: .trailing)
                 }.padding()
             }
             .fullScreenCover(isPresented: $recording, onDismiss: {

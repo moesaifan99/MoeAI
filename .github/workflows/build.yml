@@ -37,8 +37,8 @@ jobs:
       - name: Build unsigned iOS app
         run: |
           xcodebuild \
-            -project CutAI.xcodeproj \
-            -scheme CutAI \
+            -project MoeAI.xcodeproj \
+            -scheme MoeAI \
             -configuration Release \
             -sdk iphoneos \
             -derivedDataPath build \
@@ -48,13 +48,23 @@ jobs:
       - name: Package IPA
         run: |
           mkdir -p Payload
-          cp -R build/Build/Products/Release-iphoneos/CutAI.app Payload/
-          /usr/bin/ditto -c -k --sequesterRsrc --keepParent Payload CutAI.ipa
+          cp -R build/Build/Products/Release-iphoneos/MoeAI.app Payload/
+          /usr/bin/ditto -c -k --sequesterRsrc --keepParent Payload MoeAI.ipa
 
       - name: Upload IPA artifact
         uses: actions/upload-artifact@v4
         with:
+          name: MoeAI-ipa
+          path: MoeAI.ipa
+          if-no-files-found: error
+          retention-days: 14
+
+      # Same IPA under the old artifact name, so an older deploy.sh (which downloads "CutAI-ipa")
+      # keeps working. Safe to delete once deploy.sh is updated everywhere.
+      - name: Upload IPA artifact (legacy name)
+        uses: actions/upload-artifact@v4
+        with:
           name: CutAI-ipa
-          path: CutAI.ipa
+          path: MoeAI.ipa
           if-no-files-found: error
           retention-days: 14

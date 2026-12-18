@@ -1,19 +1,25 @@
-name: CutAI
+name: MoeAI
 options:
   bundleIdPrefix: com.cutai
 targets:
-  CutAI:
+  MoeAI:
     type: application
     platform: iOS
     deploymentTarget: "17.0"
     sources: [Sources]
     settings:
       base:
-        MARKETING_VERSION: "1.5.0"
+        MARKETING_VERSION: "1.6.0"
         CURRENT_PROJECT_VERSION: "1"
+        PRODUCT_NAME: MoeAI
+        # Kept on purpose: the bundle ID of the app that is already installed. Changing it would make
+        # Sideloadly install a second app next to the old one instead of updating it.
+        PRODUCT_BUNDLE_IDENTIFIER: com.cutai.CutAI
+        ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
     info:
       path: Info.plist
       properties:
+        CFBundleDisplayName: MoeAI
         NSMicrophoneUsageDescription: Records a test clip from the mic you pick.
         NSCameraUsageDescription: Records your takes.
         NSPhotoLibraryAddUsageDescription: Saves finished videos.

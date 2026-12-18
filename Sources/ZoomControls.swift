@@ -142,6 +142,7 @@ struct LensStrip: View {
                         .foregroundColor(isActive ? cutaiYellow : Color.white)
                         .frame(width: isActive ? 44 : 36, height: isActive ? 44 : 36)
                         .background(isActive ? Color.black.opacity(0.75) : Color.clear, in: Circle())
+                        .contentShape(Circle())   // inactive lens buttons have a clear background: still tappable
                 }
                 .buttonStyle(.plain)
             }

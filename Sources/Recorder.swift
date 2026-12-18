@@ -163,6 +163,10 @@ private struct PillGroup: View {
                         .padding(.horizontal, 8)
                         .background(index == selected ? Color.white : Color.clear, in: Capsule())
                         .opacity(enabled[index] ? 1 : 0.35)
+                        // A clear background is invisible to touches, so without this only the tiny text of
+                        // an unselected pill could be tapped and the rest of taps fell through to the
+                        // camera (yellow focus box). The whole capsule must count as the button.
+                        .contentShape(Capsule())
                 }
                 .buttonStyle(.plain)
                 .disabled(!enabled[index])
@@ -185,6 +189,7 @@ private struct GlassCircleButton: View {
                 .foregroundColor(tint)
                 .frame(width: 38, height: 38)
                 .background(glassFill, in: Circle())
+                .contentShape(Circle())
         }
         .buttonStyle(.plain)
     }
@@ -239,7 +244,10 @@ struct Recorder: View {
 
                 Spacer()
 
-                if camera.macroActive { macroChip }
+                macroChip
+                    .opacity(camera.macroActive ? 1 : 0)
+                    .animation(.easeInOut(duration: 0.2), value: camera.macroActive)
+                    .allowsHitTesting(false)
                 zoomArea
                 bottomBar.padding(.horizontal, 24)
             }
@@ -326,14 +334,25 @@ struct Recorder: View {
                     }
                     .padding(.horizontal, 12).padding(.vertical, 6)
                     .background(glassFill, in: Capsule())
+                    .contentShape(Capsule())
                 }
                 .buttonStyle(.plain)
                 if camera.showFocusInfo && !camera.focusInfo.isEmpty {
                     Text(camera.focusInfo)
                         .font(.system(size: 10, weight: .semibold).monospacedDigit())
                         .foregroundColor(cutaiYellow)
+                        .multilineTextAlignment(.center)
                         .padding(.horizontal, 10).padding(.vertical, 4)
-                        .background(glassFill, in: Capsule())
+                        .background(glassFill, in: RoundedRectangle(cornerRadius: 12))
+                    Button { camera.toggleSmoothFocus() } label: {
+                        Text("Smooth focus: \(camera.smoothFocus ? "ON" : "OFF")")
+                            .font(.system(size: 10, weight: .bold))
+                            .foregroundColor(.white)
+                            .padding(.horizontal, 12).padding(.vertical, 6)
+                            .background(glassFill, in: Capsule())
+                            .contentShape(Capsule())
+                    }
+                    .buttonStyle(.plain)
                 }
             }
         }
@@ -365,9 +384,11 @@ struct Recorder: View {
         ZStack(alignment: .bottom) {
             LensStrip(camera: camera, openDial: openDial)
                 .opacity(dialOpen ? 0 : 1)
-            ZoomDial(camera: camera, onInteract: scheduleDialHide)
-                .opacity(dialOpen ? 1 : 0)
-                .allowsHitTesting(dialOpen)
+                .allowsHitTesting(!dialOpen)
+            if dialOpen {
+                ZoomDial(camera: camera, onInteract: scheduleDialHide)
+                    .transition(.opacity)
+            }
         }
         .frame(height: 114, alignment: .bottom)
     }
@@ -414,6 +435,7 @@ struct Recorder: View {
                 Text("\(count) take\(count == 1 ? "" : "s")")
                     .font(.system(size: 10, weight: .semibold)).foregroundColor(.white)
             }
+            .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
         .disabled(camera.recording || count == 0 || camera.busy)
@@ -430,6 +452,7 @@ struct Recorder: View {
                     .background(Color.white.opacity(off ? 0.5 : 1), in: Circle())
                 Text("Review").font(.system(size: 10, weight: .semibold)).foregroundColor(.white)
             }
+            .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
         .disabled(off)

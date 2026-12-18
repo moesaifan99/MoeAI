@@ -1,4 +1,4 @@
-# CutAI iOS 1.5.0
+# MoeAI iOS 1.6.0
 
 
 This repository builds an unsigned iOS IPA with GitHub Actions. On Windows, use the separate `deploy.sh` script supplied alongside this project.
@@ -15,19 +15,20 @@ This repository builds an unsigned iOS IPA with GitHub Actions. On Windows, use 
 
 1. Copy the next iOS source ZIP into the root of `MoeAI`.
 2. Run `bash ./deploy.sh` from Git Bash in the repository.
-3. The script extracts the ZIP, replaces the iOS project files while preserving `.git` and `deploy.sh`, deletes the processed ZIP, commits and pushes changes, waits for the GitHub Actions build, and downloads the `CutAI-ipa` artifact into `dist/`.
+3. The script extracts the ZIP, replaces the iOS project files while preserving `.git`, `deploy.sh` and `dist/`, deletes the processed ZIP, commits and pushes changes, waits for the GitHub Actions build, and downloads the `MoeAI-ipa` artifact into `dist/` as `MoeAIV<version>.ipa`. (The workflow also publishes the same IPA as `CutAI-ipa`, so an older `deploy.sh` keeps working and just names the file `CutAIV<version>.ipa`.)
 
 ## Installing on iPhone
 
-The GitHub Actions IPA is intentionally unsigned (`CODE_SIGNING_ALLOWED=NO`). Open `dist/CutAI.ipa` in Sideloadly, select the connected iPhone, and sideload it using the same Apple account and bundle ID used for the existing installation. Sideloadly performs the signing and installation step.
+The GitHub Actions IPA is intentionally unsigned (`CODE_SIGNING_ALLOWED=NO`). Open the newest `dist/MoeAIV<version>.ipa` in Sideloadly, select the connected iPhone, and sideload it using the same Apple account and bundle ID used for the existing installation. The home-screen name is **MoeAI** and the icon is the smirk emoji; the bundle ID is deliberately still `com.cutai.CutAI` so the update replaces the installed app and keeps its saved server and takes. Sideloadly performs the signing and installation step.
 
 `deploy.sh` opens the IPA in Sideloadly and presses **Start** for you using Windows UI Automation. It does not handle Apple ID credentials or 2FA; enter those in Sideloadly if it asks. Enable Sideloadly's automatic refresh option if desired.
 
 ## Camera
 
 - **Quality:** the camera picks the exact resolution and frame rate you select (HD 1920×1080 or 4K 3840×2160 at 30/60/120), ranks the formats iOS offers, records HEVC at a high bitrate, and records SDR. After each take the saved file is read back and its real resolution, fps, codec and bitrate are shown on screen and in the review list.
-- **Focus:** pure continuous autofocus across the whole frame with smooth autofocus off, so the lens reacts immediately. The app no longer forces extra focus scans on zoom, lens or format changes (those caused visible focus pulses). Only a tap on the screen triggers a scan, then continuous autofocus resumes. iOS switches between lenses by itself for close-ups (**Auto macro**). The format pill shows `macro` when the chosen resolution/frame rate keeps the multi-lens camera, or `no macro` when iOS only offers a single lens for it. Tap the pill for a live readout of the lens, autofocus type and lens position.
+- **Focus:** continuous autofocus across the whole frame, with the lens allowed to focus as close as it can. **Smooth focus** is on by default (calm, video-style focus pulls instead of snapping and overshooting); tap the format pill and use the **Smooth focus** switch to turn it off if you prefer the fastest possible refocus. Tap-to-focus now just moves continuous autofocus to the tapped point; it no longer forces a one-shot scan (that scan was the focus pulse you saw after every tap). iOS switches between lenses by itself for close-ups (**Auto macro**). The format pill shows `macro` when the chosen resolution/frame rate keeps the ultra-wide lens reachable, or `no macro` when it does not. Tap the pill for a live readout of the lens, autofocus type, lens position, ISO and shutter speed. The **Auto macro** chip fades in and out without moving any controls, and only changes after the lens switch has held for half a second.
 - **Motion clarity:** the shutter is capped at 1/(2 x fps) (never slower than 1/60 s). Digital stabilization is off because it warps close, moving subjects; the lens's optical stabilization still works.
+- **Buttons:** every button, including unselected HD / 4K / 30 / 60 / 120 pills and the lens buttons, is tappable over its whole shape. Before 1.6.0 only the text of an unselected pill counted, so many taps fell through to the camera and showed the yellow focus box. Repeating a tap on the option that is already selected does nothing, and quick changes are merged into one camera reconfiguration.
 - **Zoom:** pinch with two fingers, tap the lens buttons (.5 / 1× / 2 / 5), or swipe on them (or tap the active one) to open the Apple-style zoom dial. The range follows what your iPhone and the selected format support.
 - Takes, review, reorder, delete and Submit & Cut work as before.
 

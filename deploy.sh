@@ -152,7 +152,7 @@ VERSION="$(printf '%s' "$VERSION" | sed 's/^[[:space:]]*//; s/[[:space:]]*$//; s
 [[ -n "$VERSION" ]] || fail "MARKETING_VERSION not found in project.yml."
 [[ "$VERSION" =~ ^[0-9]+([.][0-9]+)*$ ]] || fail "Invalid MARKETING_VERSION: $VERSION"
 
-IPA_NAME="CutAIV${VERSION}.ipa"
+IPA_NAME="MoeAIV${VERSION}.ipa"
 
 info "Detected app version: $VERSION"
 info "Expected IPA filename: $IPA_NAME"
@@ -277,7 +277,7 @@ download_with_gh() {
   TEMP="$WIN_TMP" TMP="$WIN_TMP" TMPDIR="$WIN_TMP" \
     gh run download "$RUN_ID" \
       --repo "$REPO_SLUG" \
-      --name CutAI-ipa \
+      --name MoeAI-ipa \
       --dir "$WIN_OUT"
 }
 
@@ -286,7 +286,7 @@ download_with_gh() {
 download_with_api() {
   local artifact_id zip_file
   artifact_id="$(gh api "repos/$REPO_SLUG/actions/runs/$RUN_ID/artifacts" \
-    --jq '[.artifacts[] | select(.name == "CutAI-ipa" and (.expired | not))][0].id // empty')" || return 1
+    --jq '[.artifacts[] | select(.name == "MoeAI-ipa" and (.expired | not))][0].id // empty')" || return 1
   [[ -n "$artifact_id" ]] || return 1
 
   zip_file="$DOWNLOAD_TMP/artifact.zip"
