@@ -31,6 +31,15 @@ final class Camera: NSObject, ObservableObject, AVCaptureFileOutputRecordingDele
     private var focusKickGen = 0               // newest "refocus" request; older ones cancel themselves
     private var adjustingSince: Date?          // when autofocus started hunting (watchdog)
     private var lastKickAt = Date.distantPast
+    // 1.8.0: flash + color steadiness (all owned by `queue`).
+    private var assistTimer: DispatchSourceTimer?
+    private var flashQ = false                       // queue's copy of `flash`
+    private var steadyColorQ = Camera.savedSteadyColor
+    private var nearSmooth = 0.0                     // 0 = subject far, 1 = subject very close (smoothed)
+    private var appliedTorch: Float = -1
+    private var ambientGains: AVCaptureDevice.WhiteBalanceGains?   // auto white balance seen just before the flash came on
+    private var torchGains: AVCaptureDevice.WhiteBalanceGains?     // white balance that matches the flash's own light
+    private var appliedGains: AVCaptureDevice.WhiteBalanceGains?
 
     // Owned by the main thread.
     private var recordingStartedAt: Date?
@@ -59,6 +68,7 @@ final class Camera: NSObject, ObservableObject, AVCaptureFileOutputRecordingDele
     @Published var focusInfo = ""                 // live lens / autofocus / exposure diagnostics
     @Published var smoothFocus = Camera.savedSmoothFocus   // slow, calm focus pulls (video style)
     @Published var showFocusInfo = false          // tap the format pill to show it
+    @Published var steadyColor = Camera.savedSteadyColor   // keeps colors and brightness steady when the flash is on
     @Published var thumbnail: UIImage?
     @Published var elapsedSeconds: TimeInterval = 0
     @Published var takeDurations: [URL: TimeInterval] = [:]
@@ -76,6 +86,11 @@ final class Camera: NSObject, ObservableObject, AVCaptureFileOutputRecordingDele
     static let smoothFocusKey = "moeaiSmoothFocus2"
     private static var savedSmoothFocus: Bool {
         (UserDefaults.standard.object(forKey: smoothFocusKey) as? Bool) ?? false   // off: snappy, no slow glide
+    }
+
+    static let steadyColorKey = "moeaiSteadyColor"
+    private static var savedSteadyColor: Bool {
+        (UserDefaults.standard.object(forKey: steadyColorKey) as? Bool) ?? true
     }
 
     private let folder = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0]
@@ -120,6 +135,7 @@ final class Camera: NSObject, ObservableObject, AVCaptureFileOutputRecordingDele
             applyWantedSettings()
             session.startRunning()
             installObservers()
+            startAssist()
             kickFocus(after: 0.5)
         } catch {
             say(error.localizedDescription)
@@ -187,6 +203,8 @@ final class Camera: NSObject, ObservableObject, AVCaptureFileOutputRecordingDele
         if let subjectObserver { NotificationCenter.default.removeObserver(subjectObserver) }
         subjectObserver = nil
         queue.async {
+            self.assistTimer?.cancel()
+            self.assistTimer = nil
             if let dev = self.device, dev.hasTorch, (try? dev.lockForConfiguration()) != nil {
                 if dev.isTorchModeSupported(.off) { dev.torchMode = .off }
                 dev.unlockForConfiguration()
@@ -482,15 +500,167 @@ final class Camera: NSObject, ObservableObject, AVCaptureFileOutputRecordingDele
         }
     }
 
+    /// Torch + exposure + white balance for the flash. Without the flash this puts everything back to automatic.
+    /// With the flash on, `assistTick` keeps adjusting the torch level and the colors many times a second.
     private func applyTorch() {
         guard let dev = device, dev.hasTorch else { return }
         do {
             try dev.lockForConfiguration()
             defer { dev.unlockForConfiguration() }
-            if flash { try dev.setTorchModeOn(level: 1.0) }
-            else if dev.isTorchModeSupported(.off) { dev.torchMode = .off }
+            if flashQ {
+                // Remember what automatic white balance sees BEFORE the flash lights the scene.
+                if ambientGains == nil, dev.whiteBalanceMode == .continuousAutoWhiteBalance {
+                    ambientGains = clampGains(dev.deviceWhiteBalanceGains, dev)
+                }
+                let level = torchLevel()
+                try dev.setTorchModeOn(level: level)
+                appliedTorch = level
+                // A little under-exposure keeps skin from clipping to white under the flash.
+                let bias = min(max(-0.3, dev.minExposureTargetBias), dev.maxExposureTargetBias)
+                dev.setExposureTargetBias(bias, completionHandler: nil)
+            } else {
+                if dev.isTorchModeSupported(.off) { dev.torchMode = .off }
+                appliedTorch = -1
+                ambientGains = nil
+                appliedGains = nil
+                if dev.isWhiteBalanceModeSupported(.continuousAutoWhiteBalance) {
+                    dev.whiteBalanceMode = .continuousAutoWhiteBalance
+                }
+                dev.setExposureTargetBias(0, completionHandler: nil)
+            }
         } catch {
             say("Torch unavailable: \(error.localizedDescription)")
+        }
+    }
+
+    // MARK: - Flash assist (1.8.0)
+
+    private func smoothstep(_ a: Double, _ b: Double, _ x: Double) -> Double {
+        let t = min(max((x - a) / (b - a), 0), 1)
+        return t * t * (3 - 2 * t)
+    }
+
+    /// 1 = subject very close, 0 = far. The lens position of the autofocus is the distance sensor we have.
+    private func nearTarget(_ dev: AVCaptureDevice) -> Double {
+        1.0 - smoothstep(0.08, 0.65, Double(dev.lensPosition))
+    }
+
+    /// Flash power follows distance: dim up close (no blown-out highlights), full power far away. The light
+    /// falls off with the square of the distance, so a fixed full-power flash made the picture swing wildly
+    /// whenever you moved the camera.
+    private func torchLevel() -> Float {
+        let level = Float(0.22 + 0.78 * (1.0 - nearSmooth))
+        return min(max(level, 0.05), AVCaptureDevice.maxAvailableTorchLevel)
+    }
+
+    private func clampGains(_ g: AVCaptureDevice.WhiteBalanceGains, _ dev: AVCaptureDevice) -> AVCaptureDevice.WhiteBalanceGains {
+        var r = g
+        let top = dev.maxWhiteBalanceGain
+        r.redGain = min(max(r.redGain, 1.0), top)
+        r.greenGain = min(max(r.greenGain, 1.0), top)
+        r.blueGain = min(max(r.blueGain, 1.0), top)
+        return r
+    }
+
+    private func blend(_ a: AVCaptureDevice.WhiteBalanceGains, _ b: AVCaptureDevice.WhiteBalanceGains, _ t: Float,
+                       _ dev: AVCaptureDevice) -> AVCaptureDevice.WhiteBalanceGains {
+        func mix(_ x: Float, _ y: Float) -> Float { x * powf(y / x, t) }   // geometric: even steps in color
+        var r = AVCaptureDevice.WhiteBalanceGains()
+        r.redGain = mix(a.redGain, b.redGain)
+        r.greenGain = mix(a.greenGain, b.greenGain)
+        r.blueGain = mix(a.blueGain, b.blueGain)
+        return clampGains(r, dev)
+    }
+
+    private func gainsDiffer(_ a: AVCaptureDevice.WhiteBalanceGains, _ b: AVCaptureDevice.WhiteBalanceGains) -> Bool {
+        abs(a.redGain - b.redGain) > 0.002 || abs(a.greenGain - b.greenGain) > 0.002 || abs(a.blueGain - b.blueGain) > 0.002
+    }
+
+    private func startAssist() {
+        assistTimer?.cancel()
+        let timer = DispatchSource.makeTimerSource(queue: queue)
+        timer.schedule(deadline: .now() + 0.2, repeating: .milliseconds(50), leeway: .milliseconds(10))
+        timer.setEventHandler { [weak self] in self?.assistTick() }
+        assistTimer = timer
+        timer.resume()
+    }
+
+    /// 20 times a second on `queue`: notices a lens hand-over right away, and (flash on) glides the torch
+    /// power and the white balance with the distance of the subject instead of letting them jump.
+    private func assistTick() {
+        guard let dev = device, session.isRunning else { return }
+
+        // Lens hand-over (ultra-wide <-> main). Noticed within 50 ms. While recording a one-shot refocus
+        // would pulse in the take, so it only re-aims the continuous autofocus; otherwise one fresh focus.
+        let active = dev.isVirtualDevice ? dev.activePrimaryConstituent : dev
+        if let lens = active?.deviceType, lens != lastLens {
+            let first = lastLens == nil
+            lastLens = lens
+            if !first {
+                if isRecordingFlag {
+                    if (try? dev.lockForConfiguration()) != nil {
+                        configureFocus(dev)
+                        dev.unlockForConfiguration()
+                    }
+                } else {
+                    kickFocus(after: 0.1)
+                }
+            }
+        }
+
+        guard flashQ, dev.hasTorch else { return }
+
+        // Dims at once when the subject comes close, brightens slowly when it moves away. A focus search
+        // sweeps the lens position, and this keeps that from making the light pulse.
+        let target = nearTarget(dev)
+        nearSmooth += (target - nearSmooth) * (target > nearSmooth ? 0.25 : 0.05)
+
+        let level = torchLevel()
+        let needTorch = abs(level - appliedTorch) > 0.015
+
+        var wanted: AVCaptureDevice.WhiteBalanceGains?
+        if steadyColorQ, let ambient = ambientGains, dev.isWhiteBalanceModeSupported(.locked) {
+            if torchGains == nil {
+                let values = AVCaptureDevice.WhiteBalanceTemperatureAndTintValues(temperature: 4700, tint: 0)
+                torchGains = clampGains(dev.deviceWhiteBalanceGains(for: values), dev)
+            }
+            if let flashLight = torchGains {
+                // Close: the flash is the light, so use the flash's white balance. Far: the room is the
+                // light, so use the room's. In between: slide, never jump.
+                let mixed = blend(ambient, flashLight, Float(nearSmooth), dev)
+                if dev.whiteBalanceMode != .locked || appliedGains.map({ gainsDiffer($0, mixed) }) ?? true {
+                    wanted = mixed
+                }
+            }
+        }
+
+        guard needTorch || wanted != nil, (try? dev.lockForConfiguration()) != nil else { return }
+        if needTorch {
+            try? dev.setTorchModeOn(level: level)
+            appliedTorch = level
+        }
+        if let wanted {
+            dev.setWhiteBalanceModeLocked(with: wanted, completionHandler: nil)
+            appliedGains = wanted
+        }
+        dev.unlockForConfiguration()
+    }
+
+    /// Steady color on = while the flash is on, brightness and colors glide with distance instead of jumping.
+    func toggleSteadyColor() {
+        let value = !steadyColor
+        steadyColor = value
+        UserDefaults.standard.set(value, forKey: Camera.steadyColorKey)
+        queue.async {
+            self.steadyColorQ = value
+            if !value, let dev = self.device, dev.isWhiteBalanceModeSupported(.continuousAutoWhiteBalance),
+               (try? dev.lockForConfiguration()) != nil {
+                dev.whiteBalanceMode = .continuousAutoWhiteBalance
+                dev.unlockForConfiguration()
+                self.appliedGains = nil
+                self.ambientGains = nil
+            }
+            if value { self.applyTorch() }
         }
     }
 
@@ -651,13 +821,7 @@ final class Camera: NSObject, ObservableObject, AVCaptureFileOutputRecordingDele
             guard let dev = self.device else { return }
             let active = dev.isVirtualDevice ? dev.activePrimaryConstituent : dev
             let lens = active?.deviceType
-            // After an automatic lens change (macro on / off) the new lens can keep the old lens's focus.
-            // Do one fresh focus on it so it is sharp right away (not while recording).
-            if let lens, lens != self.lastLens {
-                let first = self.lastLens == nil
-                self.lastLens = lens
-                if !first { self.kickFocus(after: 0.1) }
-            }
+            // (Lens hand-overs are handled in assistTick, 20 times a second.)
             // Watchdog: autofocus that keeps hunting for more than 1.5 s gets one fresh start.
             if dev.isAdjustingFocus && !self.isRecordingFlag {
                 if self.adjustingSince == nil { self.adjustingSince = Date() }
@@ -751,7 +915,12 @@ final class Camera: NSObject, ObservableObject, AVCaptureFileOutputRecordingDele
     func toggleFlash() {
         guard canFlash else { return }
         flash.toggle()
-        queue.async { self.applyTorch() }
+        let on = flash
+        queue.async {
+            self.flashQ = on
+            if on, let dev = self.device { self.nearSmooth = self.nearTarget(dev) }   // start at the right power
+            self.applyTorch()
+        }
     }
 
     /// Front / back camera, like the flip button in Apple's Camera app. Keeps the chosen resolution and fps
@@ -774,6 +943,9 @@ final class Camera: NSObject, ObservableObject, AVCaptureFileOutputRecordingDele
                 dev.unlockForConfiguration()
             }
             self.zoomTarget = 1.0
+            self.ambientGains = nil
+            self.torchGains = nil
+            self.appliedGains = nil
             self.lastLens = nil
             self.requestedFocusPoint = CGPoint(x: 0.5, y: 0.5)
             self.appliedQuality = ""      // forces a full re-apply on the other camera

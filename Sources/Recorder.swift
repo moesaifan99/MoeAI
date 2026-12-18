@@ -433,6 +433,15 @@ struct Recorder: View {
                             .contentShape(Capsule())
                     }
                     .buttonStyle(.plain)
+                    Button { camera.toggleSteadyColor() } label: {
+                        Text("Steady color (flash): \(camera.steadyColor ? "ON" : "OFF")")
+                            .font(.system(size: 10, weight: .bold))
+                            .foregroundColor(.white)
+                            .padding(.horizontal, 12).padding(.vertical, 6)
+                            .background(glassFill, in: Capsule())
+                            .contentShape(Capsule())
+                    }
+                    .buttonStyle(.plain)
                 }
             }
         }
