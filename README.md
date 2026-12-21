@@ -1,4 +1,4 @@
-# MoeAI iOS 1.9.3
+# MoeAI iOS 1.9.5
 
 
 This repository builds an unsigned iOS IPA with GitHub Actions. On Windows, use the separate `deploy.sh` script supplied alongside this project.
@@ -84,3 +84,14 @@ Device hardware determines which resolution/frame-rate combinations and which le
 - Drag the grip at the bottom to move the teleprompter. Use **−** and **+** at the top right to make it smaller or bigger. Its position and size are remembered.
 - The words in the photo are read on the phone (Apple Vision, no upload) and shown in the teleprompter instead of the photo. If no words are found, the photo is shown. Printed text reads well; handwriting is less reliable.
 - The teleprompter stays while you record and is removed only when you submit the takes.
+
+
+## 1.9.4
+- A **Lines / Image** button sits to the right of Redo. The teleprompter starts on the photo. **Lines** shows the words read from it, and the button then reads **Image** to switch back. It is greyed out until words are found.
+- The smallest teleprompter width is now 60% of the screen so the top-left and top-right buttons never overlap.
+
+
+## 1.9.5
+- Fixed the layout moved by 1.9.3: the top controls (X and flash) sit where they were, and the teleprompter no longer changes the layout.
+- The camera emoji (📷) moved to the left of the resolution line (for example 3840 × 2160), and is hidden while recording.
+- The Takes button, record button and Review sit higher, clear of the bottom edge.

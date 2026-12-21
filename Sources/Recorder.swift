@@ -298,6 +298,7 @@ struct Recorder: View {
     @AppStorage("teleprompter.x") private var scriptX = 0.5
     @AppStorage("teleprompter.y") private var scriptY = 0.45
     @AppStorage("teleprompter.width") private var scriptWidth = 0.7
+    @State private var showingLines = false   // false = the photo (the default), true = the words read from it
 
     var body: some View {
         ZStack {
@@ -325,10 +326,10 @@ struct Recorder: View {
                 zoomArea
                 bottomBar.padding(.horizontal, 24)
             }
-            .padding(.bottom, 8)
-            teleprompterLayer
+            .padding(.bottom, 28)   // controls sit higher, clear of the bottom edge
         }
         .background(Color.black)
+        .overlay { teleprompterLayer }
         .fullScreenCover(isPresented: $reviewing) {
             TakeReview(takes: $camera.takes, durations: camera.takeDurations, sizes: camera.takeSizes,
                        infos: camera.takeInfo,
@@ -367,13 +368,13 @@ struct Recorder: View {
         }
         .fullScreenCover(isPresented: $scriptCameraOpen, onDismiss: { endScriptPicking() }) {
             ImagePicker(source: .camera) { image in
-                if let image { camera.setScript(image); scriptShown = true }
+                if let image { camera.setScript(image); scriptShown = true; showingLines = false }
                 scriptCameraOpen = false
             }
         }
         .sheet(isPresented: $scriptLibraryOpen, onDismiss: { endScriptPicking() }) {
             ImagePicker(source: .photoLibrary) { image in
-                if let image { camera.setScript(image); scriptShown = true }
+                if let image { camera.setScript(image); scriptShown = true; showingLines = false }
                 scriptLibraryOpen = false
             }
         }
@@ -432,9 +433,6 @@ struct Recorder: View {
                       enabled: rates.map { camera.supportedFPS.contains($0) },
                       selected: rates.firstIndex(of: camera.fps) ?? 0) { camera.setFPS(rates[$0]) }
         }
-        // The pills stay centred. The script button sits directly under the X, at the same size and edge.
-        .frame(maxWidth: .infinity)
-        .overlay(alignment: .leading) { scriptButton }
     }
 
     /// Camera emoji under the X, to the left of HD. Opens the choice of a photo for the script.
@@ -483,7 +481,11 @@ struct Recorder: View {
         .clipShape(RoundedRectangle(cornerRadius: 14))
         .overlay(RoundedRectangle(cornerRadius: 14).stroke(Color.white.opacity(0.35), lineWidth: 1))
         .overlay(alignment: .topLeading) {
-            if !camera.recording { redoButton.padding(8) }
+            HStack(spacing: 6) {
+                if !camera.recording { redoButton }
+                linesButton
+            }
+            .padding(8)
         }
         .overlay(alignment: .topTrailing) { sizeButtons.padding(8) }
         .overlay(alignment: .bottom) { moveGrip(base: base, size: size, screen: screen).padding(.bottom, 2) }
@@ -492,7 +494,7 @@ struct Recorder: View {
 
     /// The words read from the photo, or the photo itself when nothing could be read.
     @ViewBuilder private func scriptContent(width: CGFloat) -> some View {
-        if let text = camera.scriptText {
+        if showingLines, let text = camera.scriptText {
             ScrollView {
                 Text(text)
                     .font(.system(size: max(15, width * 0.065), weight: .semibold))
@@ -521,11 +523,27 @@ struct Recorder: View {
         .buttonStyle(.plain)
     }
 
+    /// Switches the teleprompter between the photo and the words read from it. Greyed out until words are found.
+    private var linesButton: some View {
+        let hasLines = camera.scriptText != nil
+        return Button { showingLines.toggle() } label: {
+            Text(showingLines ? "Image" : "Lines")
+                .font(.system(size: 11, weight: .bold))
+                .foregroundColor(.white)
+                .padding(.horizontal, 10).padding(.vertical, 6)
+                .background(glassFill, in: Capsule())
+                .contentShape(Capsule())
+        }
+        .buttonStyle(.plain)
+        .disabled(!hasLines)
+        .opacity(hasLines ? 1 : 0.4)
+    }
+
     /// − and + at the top right: make the teleprompter smaller or bigger (works while recording too).
     private var sizeButtons: some View {
         HStack(spacing: 0) {
             Button {
-                scriptWidth = max(0.35, ((scriptWidth - 0.1) * 10).rounded() / 10)
+                scriptWidth = max(0.6, ((scriptWidth - 0.1) * 10).rounded() / 10)
             } label: {
                 Image(systemName: "minus").frame(width: 32, height: 28).contentShape(Rectangle())
             }
@@ -571,17 +589,28 @@ struct Recorder: View {
     @ViewBuilder private var formatPill: some View {
         if !camera.formatLine.isEmpty {
             VStack(spacing: 6) {
-                // Tap to show or hide the live lens / autofocus readout.
-                Button { camera.showFocusInfo.toggle() } label: {
-                    HStack(spacing: 6) {
-                        Image(systemName: "checkmark.circle").font(.system(size: 11, weight: .semibold)).foregroundColor(.green)
-                        Text(camera.formatLine).font(.system(size: 11, weight: .bold)).foregroundColor(.white)
+                HStack(spacing: 8) {
+                    // The camera emoji sits at the left of the resolution line. It stays in place while recording, but is hidden.
+                    scriptButton
+                        .opacity(camera.recording ? 0 : 1)
+                        .disabled(camera.recording)
+                    // Tap to show or hide the live lens / autofocus readout.
+                    Button { camera.showFocusInfo.toggle() } label: {
+                        HStack(spacing: 6) {
+                            Image(systemName: "checkmark.circle").font(.system(size: 11, weight: .semibold)).foregroundColor(.green)
+                            Text(camera.formatLine)
+                                .font(.system(size: 11, weight: .bold))
+                                .foregroundColor(.white)
+                                .lineLimit(1)
+                                .minimumScaleFactor(0.7)
+                        }
+                        .padding(.horizontal, 12).padding(.vertical, 6)
+                        .background(glassFill, in: Capsule())
+                        .contentShape(Capsule())
                     }
-                    .padding(.horizontal, 12).padding(.vertical, 6)
-                    .background(glassFill, in: Capsule())
-                    .contentShape(Capsule())
+                    .buttonStyle(.plain)
+                    .frame(maxWidth: .infinity)
                 }
-                .buttonStyle(.plain)
                 if camera.showFocusInfo && !camera.focusInfo.isEmpty {
                     Text(camera.focusInfo)
                         .font(.system(size: 10, weight: .semibold).monospacedDigit())
