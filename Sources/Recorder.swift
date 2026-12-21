@@ -292,6 +292,12 @@ struct Recorder: View {
     @State private var scriptDialogOpen = false
     @State private var scriptCameraOpen = false
     @State private var scriptLibraryOpen = false
+    @State private var scriptShown = true
+    @State private var dragOffset = CGSize.zero
+    // Teleprompter position (fraction of the screen, centre point) and width (fraction of the screen width).
+    @AppStorage("teleprompter.x") private var scriptX = 0.5
+    @AppStorage("teleprompter.y") private var scriptY = 0.45
+    @AppStorage("teleprompter.width") private var scriptWidth = 0.7
 
     var body: some View {
         ZStack {
@@ -310,7 +316,6 @@ struct Recorder: View {
                     if !camera.recording { qualityRow }
                     formatPill
                     statusLine
-                    scriptPanel
                 }
                 .padding(.horizontal, 16)
 
@@ -321,6 +326,7 @@ struct Recorder: View {
                 bottomBar.padding(.horizontal, 24)
             }
             .padding(.bottom, 8)
+            teleprompterLayer
         }
         .background(Color.black)
         .fullScreenCover(isPresented: $reviewing) {
@@ -357,17 +363,17 @@ struct Recorder: View {
             Button("Choose from Library") { openScriptPicker(useCamera: false) }
             Button("Cancel", role: .cancel) {}
         } message: {
-            Text("The photo stays on screen while you record. It is removed when you submit your takes.")
+            Text("The words are read from the photo and shown as your teleprompter. It stays while you record and is removed only when you submit your takes.")
         }
         .fullScreenCover(isPresented: $scriptCameraOpen, onDismiss: { endScriptPicking() }) {
             ImagePicker(source: .camera) { image in
-                if let image { camera.setScript(image) }
+                if let image { camera.setScript(image); scriptShown = true }
                 scriptCameraOpen = false
             }
         }
         .sheet(isPresented: $scriptLibraryOpen, onDismiss: { endScriptPicking() }) {
             ImagePicker(source: .photoLibrary) { image in
-                if let image { camera.setScript(image) }
+                if let image { camera.setScript(image); scriptShown = true }
                 scriptLibraryOpen = false
             }
         }
@@ -433,7 +439,7 @@ struct Recorder: View {
 
     /// Camera emoji under the X, to the left of HD. Opens the choice of a photo for the script.
     private var scriptButton: some View {
-        Button { scriptDialogOpen = true } label: {
+        Button { scriptTapped() } label: {
             Text("📷")
                 .font(.system(size: 16))
                 .frame(width: 38, height: 38)
@@ -444,21 +450,122 @@ struct Recorder: View {
         .accessibilityLabel("Script photo")
     }
 
-    /// The script photo, shown as a placeholder for the teleprompter. It stays while you record and is only
-    /// removed when the takes are submitted. Taps pass through it to the preview.
-    @ViewBuilder private var scriptPanel: some View {
-        if let script = camera.scriptImage {
-            Image(uiImage: script)
+    /// The teleprompter, drawn above the controls. Its position and width are remembered between camera visits.
+    private var teleprompterLayer: some View {
+        let screen = UIScreen.main.bounds.size
+        return ZStack(alignment: .topLeading) {
+            if scriptShown && camera.scriptImage != nil {
+                teleprompterPanel(screen: screen)
+            }
+        }
+        .frame(width: screen.width, height: screen.height, alignment: .topLeading)
+        .ignoresSafeArea()
+    }
+
+    private func teleprompterPanel(screen: CGSize) -> some View {
+        let width = screen.width * CGFloat(scriptWidth)
+        let size = CGSize(width: width, height: width * 1.25)
+        let base = CGPoint(x: CGFloat(scriptX) * screen.width, y: CGFloat(scriptY) * screen.height)
+        let center = clampedCenter(CGPoint(x: base.x + dragOffset.width, y: base.y + dragOffset.height),
+                                   size: size, screen: screen)
+        return ZStack {
+            scriptContent(width: width)
+            if camera.scriptReading {
+                Text("Reading script…")
+                    .font(.system(size: 11, weight: .bold))
+                    .foregroundColor(.white)
+                    .padding(.horizontal, 10).padding(.vertical, 5)
+                    .background(glassFill, in: Capsule())
+            }
+        }
+        .frame(width: size.width, height: size.height)
+        .background(Color.black.opacity(0.6))
+        .clipShape(RoundedRectangle(cornerRadius: 14))
+        .overlay(RoundedRectangle(cornerRadius: 14).stroke(Color.white.opacity(0.35), lineWidth: 1))
+        .overlay(alignment: .topLeading) {
+            if !camera.recording { redoButton.padding(8) }
+        }
+        .overlay(alignment: .topTrailing) { sizeButtons.padding(8) }
+        .overlay(alignment: .bottom) { moveGrip(base: base, size: size, screen: screen).padding(.bottom, 2) }
+        .position(center)
+    }
+
+    /// The words read from the photo, or the photo itself when nothing could be read.
+    @ViewBuilder private func scriptContent(width: CGFloat) -> some View {
+        if let text = camera.scriptText {
+            ScrollView {
+                Text(text)
+                    .font(.system(size: max(15, width * 0.065), weight: .semibold))
+                    .foregroundColor(.white)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .padding(.horizontal, 14)
+                    .padding(.top, 44)
+                    .padding(.bottom, 30)
+            }
+        } else if let image = camera.scriptImage {
+            Image(uiImage: image)
                 .resizable()
                 .scaledToFit()
-                .frame(maxWidth: .infinity)
-                .frame(maxHeight: 260)
-                .background(Color.black.opacity(0.45))
-                .clipShape(RoundedRectangle(cornerRadius: 14))
-                .overlay(RoundedRectangle(cornerRadius: 14).stroke(Color.white.opacity(0.35), lineWidth: 1))
-                .allowsHitTesting(false)
-                .accessibilityLabel("Script")
         }
+    }
+
+    private var redoButton: some View {
+        Button { scriptDialogOpen = true } label: {
+            Label("Redo", systemImage: "arrow.counterclockwise")
+                .font(.system(size: 11, weight: .bold))
+                .foregroundColor(.white)
+                .padding(.horizontal, 10).padding(.vertical, 6)
+                .background(glassFill, in: Capsule())
+                .contentShape(Capsule())
+        }
+        .buttonStyle(.plain)
+    }
+
+    /// − and + at the top right: make the teleprompter smaller or bigger (works while recording too).
+    private var sizeButtons: some View {
+        HStack(spacing: 0) {
+            Button {
+                scriptWidth = max(0.35, ((scriptWidth - 0.1) * 10).rounded() / 10)
+            } label: {
+                Image(systemName: "minus").frame(width: 32, height: 28).contentShape(Rectangle())
+            }
+            Button {
+                scriptWidth = min(1.0, ((scriptWidth + 0.1) * 10).rounded() / 10)
+            } label: {
+                Image(systemName: "plus").frame(width: 32, height: 28).contentShape(Rectangle())
+            }
+        }
+        .font(.system(size: 13, weight: .bold))
+        .foregroundColor(.white)
+        .buttonStyle(.plain)
+        .background(glassFill, in: Capsule())
+    }
+
+    /// A grip at the bottom: drag it to move the teleprompter. Dragging the text itself scrolls it instead.
+    private func moveGrip(base: CGPoint, size: CGSize, screen: CGSize) -> some View {
+        Capsule()
+            .fill(Color.white.opacity(0.85))
+            .frame(width: 44, height: 5)
+            .frame(width: 96, height: 28)
+            .contentShape(Rectangle())
+            .gesture(
+                DragGesture(minimumDistance: 2, coordinateSpace: .global)
+                    .onChanged { dragOffset = $0.translation }
+                    .onEnded { value in
+                        let moved = clampedCenter(
+                            CGPoint(x: base.x + value.translation.width, y: base.y + value.translation.height),
+                            size: size, screen: screen)
+                        scriptX = Double(moved.x / screen.width)
+                        scriptY = Double(moved.y / screen.height)
+                        dragOffset = .zero
+                    }
+            )
+    }
+
+    /// Keeps the whole teleprompter on screen.
+    private func clampedCenter(_ p: CGPoint, size: CGSize, screen: CGSize) -> CGPoint {
+        CGPoint(x: min(max(p.x, size.width / 2), screen.width - size.width / 2),
+                y: min(max(p.y, size.height / 2), screen.height - size.height / 2))
     }
 
     @ViewBuilder private var formatPill: some View {
@@ -641,6 +748,15 @@ struct Recorder: View {
         // Let the confirmation dialog close before the next screen opens.
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.4) {
             if useCamera { scriptCameraOpen = true } else { scriptLibraryOpen = true }
+        }
+    }
+
+    /// First tap (no script yet) asks for a photo. Later taps close the teleprompter and open it again.
+    private func scriptTapped() {
+        if camera.scriptImage == nil {
+            scriptDialogOpen = true
+        } else {
+            scriptShown.toggle()
         }
     }
 

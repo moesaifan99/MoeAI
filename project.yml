@@ -9,8 +9,8 @@ targets:
     sources: [Sources]
     settings:
       base:
-        MARKETING_VERSION: "1.9.2"
-        CURRENT_PROJECT_VERSION: "20"
+        MARKETING_VERSION: "1.9.3"
+        CURRENT_PROJECT_VERSION: "21"
         PRODUCT_NAME: MoeAI
         # Kept on purpose: the bundle ID of the app that is already installed. Changing it would make
         # Sideloadly install a second app next to the old one instead of updating it.

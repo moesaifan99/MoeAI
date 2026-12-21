@@ -2,6 +2,7 @@ import SwiftUI
 import UIKit
 import AVFoundation
 import Combine
+import Vision
 
 final class Camera: NSObject, ObservableObject, AVCaptureFileOutputRecordingDelegate {
     let session = AVCaptureSession()
@@ -73,6 +74,8 @@ final class Camera: NSObject, ObservableObject, AVCaptureFileOutputRecordingDele
     @Published var macroActive = false           // ultra-wide lens engaged automatically for a close subject
     @Published var canFlash = true               // the active camera has a torch (the front one does not)
     @Published var scriptImage: UIImage? = Camera.loadSavedScript()   // script photo (teleprompter placeholder)
+    @Published var scriptText: String? = Camera.loadSavedScriptText() // words read from the photo (shown instead)
+    @Published var scriptReading = false                              // true while the words are being read
 
     /// Points of finger travel on the zoom dial for one doubling of zoom.
     static let dialPointsPerOctave: CGFloat = 109
@@ -1075,21 +1078,63 @@ final class Camera: NSObject, ObservableObject, AVCaptureFileOutputRecordingDele
         UIImage(contentsOfFile: scriptFileURL.path)
     }
 
-    /// Replaces the script photo. It is shrunk and re-encoded first, so the file stays small and upright.
+    static var scriptTextFileURL: URL {
+        FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0].appendingPathComponent("Script.txt")
+    }
+
+    private static func loadSavedScriptText() -> String? {
+        guard let text = try? String(contentsOf: scriptTextFileURL, encoding: .utf8), !text.isEmpty else { return nil }
+        return text
+    }
+
+    /// Reads the words in a script photo. Runs on the phone only; nothing is sent anywhere.
+    static func readText(in image: UIImage) -> String {
+        guard let cgImage = image.cgImage else { return "" }
+        let request = VNRecognizeTextRequest()
+        request.recognitionLevel = .accurate
+        request.usesLanguageCorrection = true
+        do {
+            try VNImageRequestHandler(cgImage: cgImage, orientation: .up, options: [:]).perform([request])
+        } catch {
+            return ""
+        }
+        // Vision's origin is the bottom left, so a larger midY is higher on the page: read top to bottom.
+        let lines = (request.results ?? []).sorted { $0.boundingBox.midY > $1.boundingBox.midY }
+        return lines.compactMap { $0.topCandidates(1).first?.string }.joined(separator: "\n")
+    }
+
+    /// Replaces the script photo and reads its words in the background. Until the words are ready the photo is
+    /// shown. Only the newest photo is saved: a photo that was replaced or removed meanwhile is ignored.
     func setScript(_ image: UIImage) {
         let prepared = Camera.downscaled(image, maxSide: 1600)
         scriptImage = prepared
-        let url = Camera.scriptFileURL
+        scriptText = nil
+        scriptReading = true
         DispatchQueue.global(qos: .utility).async {
-            guard let data = prepared.jpegData(compressionQuality: 0.9) else { return }
-            try? data.write(to: url, options: .atomic)
+            let jpeg = prepared.jpegData(compressionQuality: 0.9)
+            let text = Camera.readText(in: prepared)
+            DispatchQueue.main.async {
+                guard self.scriptImage === prepared else { return }
+                self.scriptReading = false
+                if let jpeg { try? jpeg.write(to: Camera.scriptFileURL, options: .atomic) }
+                if text.isEmpty {
+                    self.scriptText = nil
+                    try? FileManager.default.removeItem(at: Camera.scriptTextFileURL)
+                } else {
+                    self.scriptText = text
+                    try? text.write(to: Camera.scriptTextFileURL, atomically: true, encoding: .utf8)
+                }
+            }
         }
     }
 
-    /// Deletes the script photo completely. Called only when the takes are submitted.
+    /// Deletes the script photo and its words completely. Called only when the takes are submitted.
     func removeScript() {
         scriptImage = nil
+        scriptText = nil
+        scriptReading = false
         try? FileManager.default.removeItem(at: Camera.scriptFileURL)
+        try? FileManager.default.removeItem(at: Camera.scriptTextFileURL)
     }
 
     /// Redraws the picture upright at a capped size (this also bakes in the camera's orientation tag).

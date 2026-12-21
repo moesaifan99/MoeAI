@@ -1,4 +1,4 @@
-# MoeAI iOS 1.9.2
+# MoeAI iOS 1.9.3
 
 
 This repository builds an unsigned iOS IPA with GitHub Actions. On Windows, use the separate `deploy.sh` script supplied alongside this project.
@@ -76,3 +76,11 @@ Device hardware determines which resolution/frame-rate combinations and which le
 ## 1.9.2
 - Record button: the whole circle is now the tap target (before, only the red shape counted, so a normal touch missed and you had to press hard). It shrinks slightly while pressed and morphs between circle and square with a spring, like the native camera.
 - Script photo: a camera emoji button sits directly under the X, to the left of HD. It offers **Take Photo** or **Choose from Library**, and the picture stays on screen as the placeholder for your script while you record. It is removed only when you submit the takes (**Submit takes** buttons); **Save take to Phone** does not remove it.
+
+
+## 1.9.3
+- Script photo button (📷): the first tap asks to take or choose a photo. Once a script exists, each tap closes or opens the teleprompter.
+- The teleprompter has a **Redo** button at the top left (hidden while recording) to pick a new photo.
+- Drag the grip at the bottom to move the teleprompter. Use **−** and **+** at the top right to make it smaller or bigger. Its position and size are remembered.
+- The words in the photo are read on the phone (Apple Vision, no upload) and shown in the teleprompter instead of the photo. If no words are found, the photo is shown. Printed text reads well; handwriting is less reliable.
+- The teleprompter stays while you record and is removed only when you submit the takes.
