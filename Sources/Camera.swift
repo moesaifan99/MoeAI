@@ -72,6 +72,7 @@ final class Camera: NSObject, ObservableObject, AVCaptureFileOutputRecordingDele
     @Published var flipping = false              // true while switching cameras (preview blurs briefly)
     @Published var macroActive = false           // ultra-wide lens engaged automatically for a close subject
     @Published var canFlash = true               // the active camera has a torch (the front one does not)
+    @Published var scriptImage: UIImage? = Camera.loadSavedScript()   // script photo (teleprompter placeholder)
 
     /// Points of finger travel on the zoom dial for one doubling of zoom.
     static let dialPointsPerOctave: CGFloat = 109
@@ -1062,10 +1063,53 @@ final class Camera: NSObject, ObservableObject, AVCaptureFileOutputRecordingDele
 
     func say(_ text: String) { DispatchQueue.main.async { self.status = text } }
 
+    // MARK: - Script photo
+
+    /// The script photo sits in Documents next to the takes, so it survives leaving the camera or relaunching
+    /// the app. It is deleted only when the takes are submitted (see handOff).
+    static var scriptFileURL: URL {
+        FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0].appendingPathComponent("Script.jpg")
+    }
+
+    private static func loadSavedScript() -> UIImage? {
+        UIImage(contentsOfFile: scriptFileURL.path)
+    }
+
+    /// Replaces the script photo. It is shrunk and re-encoded first, so the file stays small and upright.
+    func setScript(_ image: UIImage) {
+        let prepared = Camera.downscaled(image, maxSide: 1600)
+        scriptImage = prepared
+        let url = Camera.scriptFileURL
+        DispatchQueue.global(qos: .utility).async {
+            guard let data = prepared.jpegData(compressionQuality: 0.9) else { return }
+            try? data.write(to: url, options: .atomic)
+        }
+    }
+
+    /// Deletes the script photo completely. Called only when the takes are submitted.
+    func removeScript() {
+        scriptImage = nil
+        try? FileManager.default.removeItem(at: Camera.scriptFileURL)
+    }
+
+    /// Redraws the picture upright at a capped size (this also bakes in the camera's orientation tag).
+    private static func downscaled(_ image: UIImage, maxSide: CGFloat) -> UIImage {
+        let size = image.size
+        let longest = max(size.width, size.height)
+        let scale = longest > maxSide ? maxSide / longest : 1
+        let target = CGSize(width: (size.width * scale).rounded(), height: (size.height * scale).rounded())
+        let format = UIGraphicsImageRendererFormat.default()
+        format.scale = 1
+        return UIGraphicsImageRenderer(size: target, format: format).image { _ in
+            image.draw(in: CGRect(origin: .zero, size: target))
+        }
+    }
+
     // MARK: - Submit
 
-    /// Hands the takes to the background uploader and clears them from the recorder. The camera screen can
-    /// close right away: sending and stitching carry on without it. Returns false (and says why) if it could not.
+    /// Hands the takes to the background uploader and clears them from the recorder, together with the script
+    /// photo (the only place it is deleted). The camera screen can close right away: sending and stitching
+    /// carry on without it. Returns false (and says why) if it could not.
     func handOff(to server: URL, autoExport: Bool, mode: SubmitMode = .cut) -> Bool {
         guard !takes.isEmpty else { status = "Record at least one take first."; return false }
         guard Uploader.shared.submit(files: takes, server: server, autoExport: autoExport, mode: mode) else {
@@ -1082,6 +1126,7 @@ final class Camera: NSObject, ObservableObject, AVCaptureFileOutputRecordingDele
         thumbnailSource = nil
         status = ""
         loadTakes()      // the files now live in the Uploading folder, so the recorder starts empty
+        removeScript()   // submitting is the only thing that deletes the script photo
         return true
     }
 }

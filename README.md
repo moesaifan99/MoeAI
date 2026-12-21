@@ -1,4 +1,4 @@
-# MoeAI iOS 1.8.5
+# MoeAI iOS 1.9.2
 
 
 This repository builds an unsigned iOS IPA with GitHub Actions. On Windows, use the separate `deploy.sh` script supplied alongside this project.
@@ -71,3 +71,8 @@ Device hardware determines which resolution/frame-rate combinations and which le
 - Removed manual torch intensity and exposure-bias writes from flash activation.
 - Serialized flash state changes on the camera queue and guarded against inactive sessions, front cameras, and unavailable torch hardware.
 - Turns the previous device's torch off before swapping camera inputs.
+
+
+## 1.9.2
+- Record button: the whole circle is now the tap target (before, only the red shape counted, so a normal touch missed and you had to press hard). It shrinks slightly while pressed and morphs between circle and square with a spring, like the native camera.
+- Script photo: a camera emoji button sits directly under the X, to the left of HD. It offers **Take Photo** or **Choose from Library**, and the picture stays on screen as the placeholder for your script while you record. It is removed only when you submit the takes (**Submit takes** buttons); **Save take to Phone** does not remove it.

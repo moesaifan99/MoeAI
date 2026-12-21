@@ -289,6 +289,9 @@ struct Recorder: View {
     @State private var dialHide: DispatchWorkItem?
     @State private var flipTurns = 0
     @State private var exiting = false
+    @State private var scriptDialogOpen = false
+    @State private var scriptCameraOpen = false
+    @State private var scriptLibraryOpen = false
 
     var body: some View {
         ZStack {
@@ -307,6 +310,7 @@ struct Recorder: View {
                     if !camera.recording { qualityRow }
                     formatPill
                     statusLine
+                    scriptPanel
                 }
                 .padding(.horizontal, 16)
 
@@ -346,6 +350,27 @@ struct Recorder: View {
         .onAppear { camera.start(); UIApplication.shared.isIdleTimerDisabled = true }
         .onDisappear { camera.stop(); UIApplication.shared.isIdleTimerDisabled = Uploader.shared.isBusy }
         .onReceive(NotificationCenter.default.publisher(for: AVAudioSession.routeChangeNotification)) { _ in camera.refresh() }
+        .confirmationDialog("Script", isPresented: $scriptDialogOpen, titleVisibility: .visible) {
+            if UIImagePickerController.isSourceTypeAvailable(.camera) {
+                Button("Take Photo") { openScriptPicker(useCamera: true) }
+            }
+            Button("Choose from Library") { openScriptPicker(useCamera: false) }
+            Button("Cancel", role: .cancel) {}
+        } message: {
+            Text("The photo stays on screen while you record. It is removed when you submit your takes.")
+        }
+        .fullScreenCover(isPresented: $scriptCameraOpen, onDismiss: { endScriptPicking() }) {
+            ImagePicker(source: .camera) { image in
+                if let image { camera.setScript(image) }
+                scriptCameraOpen = false
+            }
+        }
+        .sheet(isPresented: $scriptLibraryOpen, onDismiss: { endScriptPicking() }) {
+            ImagePicker(source: .photoLibrary) { image in
+                if let image { camera.setScript(image) }
+                scriptLibraryOpen = false
+            }
+        }
     }
 
     // MARK: Pieces
@@ -400,6 +425,39 @@ struct Recorder: View {
             PillGroup(labels: rates.map { String($0) },
                       enabled: rates.map { camera.supportedFPS.contains($0) },
                       selected: rates.firstIndex(of: camera.fps) ?? 0) { camera.setFPS(rates[$0]) }
+        }
+        // The pills stay centred. The script button sits directly under the X, at the same size and edge.
+        .frame(maxWidth: .infinity)
+        .overlay(alignment: .leading) { scriptButton }
+    }
+
+    /// Camera emoji under the X, to the left of HD. Opens the choice of a photo for the script.
+    private var scriptButton: some View {
+        Button { scriptDialogOpen = true } label: {
+            Text("📷")
+                .font(.system(size: 16))
+                .frame(width: 38, height: 38)
+                .background(glassFill, in: Circle())
+                .contentShape(Circle())
+        }
+        .buttonStyle(.plain)
+        .accessibilityLabel("Script photo")
+    }
+
+    /// The script photo, shown as a placeholder for the teleprompter. It stays while you record and is only
+    /// removed when the takes are submitted. Taps pass through it to the preview.
+    @ViewBuilder private var scriptPanel: some View {
+        if let script = camera.scriptImage {
+            Image(uiImage: script)
+                .resizable()
+                .scaledToFit()
+                .frame(maxWidth: .infinity)
+                .frame(maxHeight: 260)
+                .background(Color.black.opacity(0.45))
+                .clipShape(RoundedRectangle(cornerRadius: 14))
+                .overlay(RoundedRectangle(cornerRadius: 14).stroke(Color.white.opacity(0.35), lineWidth: 1))
+                .allowsHitTesting(false)
+                .accessibilityLabel("Script")
         }
     }
 
@@ -524,9 +582,13 @@ struct Recorder: View {
                     .fill(Color(red: 1.0, green: 0.23, blue: 0.19))
                     .frame(width: camera.recording ? 30 : 62, height: camera.recording ? 30 : 62)
             }
-            .animation(.easeInOut(duration: 0.18), value: camera.recording)
+            // The whole circle is the target. Before, only the red shape counted (30 pt while recording), so
+            // an ordinary tap missed and you had to press hard on the small square.
+            .frame(width: 80, height: 80)
+            .contentShape(Circle())
+            .animation(.spring(response: 0.3, dampingFraction: 0.78), value: camera.recording)
         }
-        .buttonStyle(.plain)
+        .buttonStyle(RecordPressStyle())
         .disabled(camera.busy)
     }
 
@@ -573,6 +635,19 @@ struct Recorder: View {
 
     // MARK: Actions
 
+    private func openScriptPicker(useCamera: Bool) {
+        // The system picker uses its own camera or photo library, so the preview session steps aside first.
+        camera.setPreviewActive(false)
+        // Let the confirmation dialog close before the next screen opens.
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.4) {
+            if useCamera { scriptCameraOpen = true } else { scriptLibraryOpen = true }
+        }
+    }
+
+    private func endScriptPicking() {
+        camera.setPreviewActive(true)
+    }
+
     private func handlePinch(_ state: UIGestureRecognizer.State, _ scale: CGFloat) {
         camera.pinch(state, scale)
         if state == .began || state == .changed || state == .ended {
@@ -591,5 +666,45 @@ struct Recorder: View {
         let item = DispatchWorkItem { withAnimation(.easeOut(duration: 0.2)) { dialOpen = false } }
         dialHide = item
         DispatchQueue.main.asyncAfter(deadline: .now() + 2.5, execute: item)
+    }
+}
+
+/// Native-camera feel: the shutter shrinks a little while the finger is down and springs back on release.
+private struct RecordPressStyle: ButtonStyle {
+    func makeBody(configuration: Configuration) -> some View {
+        configuration.label
+            .scaleEffect(configuration.isPressed ? 0.9 : 1.0)
+            .animation(.spring(response: 0.25, dampingFraction: 0.7), value: configuration.isPressed)
+    }
+}
+
+/// The system camera or photo library, used to pick the script photo.
+struct ImagePicker: UIViewControllerRepresentable {
+    let source: UIImagePickerController.SourceType
+    let onPick: (UIImage?) -> Void
+
+    func makeUIViewController(context: Context) -> UIImagePickerController {
+        let picker = UIImagePickerController()
+        picker.sourceType = source
+        picker.delegate = context.coordinator
+        return picker
+    }
+
+    func updateUIViewController(_ controller: UIImagePickerController, context: Context) {}
+
+    func makeCoordinator() -> Coordinator { Coordinator(onPick: onPick) }
+
+    final class Coordinator: NSObject, UIImagePickerControllerDelegate, UINavigationControllerDelegate {
+        let onPick: (UIImage?) -> Void
+        init(onPick: @escaping (UIImage?) -> Void) { self.onPick = onPick }
+
+        func imagePickerController(_ picker: UIImagePickerController,
+                                   didFinishPickingMediaWithInfo info: [UIImagePickerController.InfoKey: Any]) {
+            onPick(info[.originalImage] as? UIImage)
+        }
+
+        func imagePickerControllerDidCancel(_ picker: UIImagePickerController) {
+            onPick(nil)
+        }
     }
 }
