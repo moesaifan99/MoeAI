@@ -1158,9 +1158,7 @@ final class Camera: NSObject, ObservableObject, AVCaptureFileOutputRecordingDele
     func handOff(to server: URL, autoExport: Bool, mode: SubmitMode = .cut) -> Bool {
         guard !takes.isEmpty else { status = "Record at least one take first."; return false }
         guard Uploader.shared.submit(files: takes, server: server, autoExport: autoExport, mode: mode) else {
-            status = Uploader.shared.isBusy
-                ? "The previous batch is still sending. Wait for it to finish (see the bar on the home screen)."
-                : "Could not prepare the takes for sending."
+            status = "Could not prepare the takes for sending. They are still here."
             return false
         }
         takes.removeAll()

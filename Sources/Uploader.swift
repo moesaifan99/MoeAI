@@ -49,12 +49,29 @@ final class Uploader: ObservableObject {
     /// True when the takes are already on the server and only the save to Photos is left.
     @Published private(set) var savingStage = false
 
-    private var pending: PendingSubmission?
+    /// Batches waiting to be sent, in the order they were handed over. The first one is on its way.
+    private var queue: [PendingSubmission] = []
+    private var pending: PendingSubmission? {
+        get { queue.first }
+        set {
+            if let newValue {
+                if queue.isEmpty { queue.append(newValue) } else { queue[0] = newValue }
+            } else if !queue.isEmpty {
+                queue.removeFirst()
+            }
+        }
+    }
     private var running = false
     private var lastServer: URL?
     private var lastPercent = -1
+    /// Batches after the one on its way. Shown on the home screen and on the camera screen.
+    @Published private(set) var waiting = 0
+    /// True while the camera screen is open. The screen then stays awake, also when a batch finishes.
+    static var recorderOpen = false
 
+    /// 1.9.5 kept one batch under storeKey. 1.9.6 keeps the whole queue under queueKey.
     private static let storeKey = "moeaiPendingSubmission"
+    private static let queueKey = "moeaiPendingQueue"
 
     static var folder: URL {
         let docs = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0]
@@ -67,9 +84,17 @@ final class Uploader: ObservableObject {
     }
 
     private init() {
-        if let data = UserDefaults.standard.data(forKey: Uploader.storeKey),
-           let saved = try? JSONDecoder().decode(PendingSubmission.self, from: data) {
-            pending = saved
+        let defaults = UserDefaults.standard
+        if let data = defaults.data(forKey: Uploader.queueKey),
+           let saved = try? JSONDecoder().decode([PendingSubmission].self, from: data) {
+            queue = saved
+        } else if let data = defaults.data(forKey: Uploader.storeKey),
+                  let saved = try? JSONDecoder().decode(PendingSubmission.self, from: data) {
+            queue = [saved]                       // a batch saved by 1.9.5
+            defaults.removeObject(forKey: Uploader.storeKey)
+        }
+        persist()
+        if let saved = pending {
             savingStage = saved.stitchedID != nil
             phase = .failed
             message = saved.stitchedID != nil
@@ -79,30 +104,37 @@ final class Uploader: ObservableObject {
     }
 
     /// True while a batch is on its way (keeps the screen awake, blocks a second batch).
-    var isBusy: Bool { pending != nil }
+    var isBusy: Bool { !queue.isEmpty }
 
     // MARK: - Public
 
-    /// Takes over the takes (they are moved out of the recorder) and starts sending. Returns false if
-    /// another batch is still on its way.
+    /// Takes over the takes (they are moved out of the recorder) and queues them to be sent. A batch handed over
+    /// while an earlier one is still on its way waits its turn, so the next product can be recorded and submitted
+    /// at once. Returns false if the takes could not be taken over.
     func submit(files: [URL], server: URL, autoExport: Bool, mode: SubmitMode = .cut) -> Bool {
-        guard pending == nil, !files.isEmpty else { return false }
+        guard !files.isEmpty else { return false }
         let fm = FileManager.default
+        var names: [String] = []
         do {
             try fm.createDirectory(at: Uploader.folder, withIntermediateDirectories: true)
-            var names: [String] = []
             for file in files {
-                let target = Uploader.folder.appendingPathComponent(file.lastPathComponent)
-                if fm.fileExists(atPath: target.path) { try fm.removeItem(at: target) }
+                // A take already waiting in another batch is never replaced: this one gets a new name.
+                var target = Uploader.folder.appendingPathComponent(file.lastPathComponent)
+                if fm.fileExists(atPath: target.path) {
+                    let base = file.deletingPathExtension().lastPathComponent
+                    target = Uploader.folder.appendingPathComponent(
+                        "\(base)_\(UUID().uuidString.prefix(6)).\(file.pathExtension)")
+                }
                 try fm.moveItem(at: file, to: target)
-                names.append(file.lastPathComponent)
+                names.append(target.lastPathComponent)
             }
-            pending = PendingSubmission(files: names, autoExport: autoExport, mode: mode)
         } catch {
             return false
         }
+        let startsNow = queue.isEmpty
+        queue.append(PendingSubmission(files: names, autoExport: autoExport, mode: mode))
         persist()
-        begin(server: server)
+        if startsNow { begin(server: server) }
         return true
     }
 
@@ -124,10 +156,16 @@ final class Uploader: ObservableObject {
         for name in batch.files { try? FileManager.default.removeItem(at: Uploader.folder.appendingPathComponent(name)) }
         if let id = batch.stitchedID { try? FileManager.default.removeItem(at: Uploader.stitchedFile(id)) }
         finishCleanup()
-        savingStage = false
-        phase = .idle
-        message = ""
         fraction = 0
+        if let next = pending {                    // batches still waiting stay paused until Retry
+            savingStage = next.stitchedID != nil
+            phase = .failed
+            message = "Upload paused. Your takes are safe on this iPhone. More takes are waiting; tap Retry."
+        } else {
+            savingStage = false
+            phase = .idle
+            message = ""
+        }
     }
 
     // MARK: - Running
@@ -154,8 +192,13 @@ final class Uploader: ObservableObject {
             await self.runAll(server: server)
             await MainActor.run {
                 self.running = false
-                UIApplication.shared.isIdleTimerDisabled = false
                 if box.id != .invalid { UIApplication.shared.endBackgroundTask(box.id); box.id = .invalid }
+                self.updateIdleTimer()
+                if self.pending != nil && self.phase != .failed {
+                    self.begin(server: server)                 // the next batch in the queue
+                } else if self.phase == .done {
+                    Task { await self.clearDoneBanner() }
+                }
             }
         }
     }
@@ -272,7 +315,6 @@ final class Uploader: ObservableObject {
                 : "Sent to CutAI.\(joined) Auto-Cut is running on your server."
             self.fraction = 1
         }
-        await clearDoneBanner()
     }
 
     /// "Stitch & save to phone": wait for the join, then bring the joined video back and put it in Photos.
@@ -339,7 +381,6 @@ final class Uploader: ObservableObject {
             self.message = "Saved to Photos. The joined video is also in CutAI under its parent video, ready for Auto-Cut."
             self.fraction = 1
         }
-        await clearDoneBanner()
     }
 
     private func clearDoneBanner() async {
@@ -392,11 +433,17 @@ final class Uploader: ObservableObject {
     }
 
     private func persist() {
-        if let pending, let data = try? JSONEncoder().encode(pending) {
-            UserDefaults.standard.set(data, forKey: Uploader.storeKey)
-        } else {
-            UserDefaults.standard.removeObject(forKey: Uploader.storeKey)
+        waiting = max(0, queue.count - 1)
+        if queue.isEmpty {
+            UserDefaults.standard.removeObject(forKey: Uploader.queueKey)
+        } else if let data = try? JSONEncoder().encode(queue) {
+            UserDefaults.standard.set(data, forKey: Uploader.queueKey)
         }
+    }
+
+    /// The screen stays awake while a batch is on its way or the camera screen is open.
+    private func updateIdleTimer() {
+        UIApplication.shared.isIdleTimerDisabled = Uploader.recorderOpen || !queue.isEmpty
     }
 
     private func finishCleanup() {

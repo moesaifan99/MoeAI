@@ -125,6 +125,11 @@ struct UploadBanner: View {
                 Text(uploader.message)
                     .font(.footnote.weight(.semibold))
                     .fixedSize(horizontal: false, vertical: true)
+                if uploader.waiting > 0 {
+                    Text("\(uploader.waiting) more \(uploader.waiting == 1 ? "batch" : "batches") waiting to be sent.")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
                 if uploader.phase == .uploading {
                     ProgressView(value: uploader.fraction)
                 }

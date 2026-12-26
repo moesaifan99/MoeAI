@@ -143,10 +143,11 @@ struct TakeReview: View {
                 Text(notice ?? "")
             }
             .onAppear { if originalOrder.isEmpty { originalOrder = takes } }
-            // The player lives in its own view with its own state. Before 1.7.5 a new AVPlayer was created every
-            // time this screen refreshed (which happens whenever the camera or a take's info updates), so the
-            // video restarted and flashed at random.
-            .fullScreenCover(item: $previewItem) { item in
+        }
+        // The player is an overlay, not a cover, so the list stays visible behind it while it is pulled down
+        // (as in the Photos app). It is created once per take and removed when it closes.
+        .overlay {
+            if let item = previewItem {
                 TakePlayerScreen(url: item.url) { previewItem = nil }
             }
         }
@@ -195,19 +196,34 @@ private struct PlayerController: UIViewControllerRepresentable {
     }
 }
 
+/// The take player. Pull it down to close it, as in the Photos app: the video follows your finger, the screen
+/// behind it fades, and it closes when you let go past the middle or flick down. Done closes it too.
 private struct TakePlayerScreen: View {
     let close: () -> Void
     @StateObject private var holder: PlayerHolder
+    /// How far the video is pulled down, in points.
+    @State private var pull: CGFloat = 0
+    /// True while the current gesture is a downward pull. A sideways drag (scrubbing) is left to the player.
+    @State private var pulling = false
 
     init(url: URL, close: @escaping () -> Void) {
         self.close = close
         _holder = StateObject(wrappedValue: PlayerHolder(url: url))
     }
 
+    /// 0 at rest, 1 once the video is pulled 400 points down.
+    private var progress: CGFloat { min(1, max(0, pull / 400)) }
+
     var body: some View {
         ZStack(alignment: .topTrailing) {
-            Color.black.ignoresSafeArea()
-            PlayerController(player: holder.player).ignoresSafeArea()
+            Color.black
+                .opacity(1 - Double(progress) * 0.6)
+                .ignoresSafeArea()
+            PlayerController(player: holder.player)
+                .ignoresSafeArea()
+                .scaleEffect(1 - progress * 0.12)
+                .offset(y: pull)
+                .simultaneousGesture(pullDown)
             Button(action: close) {
                 Text("Done")
                     .font(.system(size: 14, weight: .bold))
@@ -218,9 +234,39 @@ private struct TakePlayerScreen: View {
             }
             .buttonStyle(.plain)
             .padding(.top, 8).padding(.trailing, 16)
+            .opacity(1 - Double(progress))
         }
         .onAppear { holder.player.play() }
         .onDisappear { holder.player.pause() }
+    }
+
+    private var pullDown: some Gesture {
+        DragGesture(minimumDistance: 12)
+            .onChanged { value in
+                if !pulling {
+                    // Decided once per gesture: it is a pull only if it starts mostly downward.
+                    let dy = value.translation.height
+                    guard dy > 0, dy > abs(value.translation.width) * 1.5 else { return }
+                    pulling = true
+                }
+                pull = max(0, value.translation.height)
+            }
+            .onEnded { value in
+                guard pulling else { return }
+                pulling = false
+                if pull > 150 || value.predictedEndTranslation.height > 500 {
+                    // Slide the rest of the way off the bottom, then close.
+                    withAnimation(.easeIn(duration: 0.22), completionCriteria: .logicallyComplete) {
+                        pull = 1000
+                    } completion: {
+                        close()
+                    }
+                } else {
+                    withAnimation(.spring(response: 0.35, dampingFraction: 0.85)) {
+                        pull = 0
+                    }
+                }
+            }
     }
 }
 
@@ -283,6 +329,7 @@ private struct GlassCircleButton: View {
 struct Recorder: View {
     let server: URL
     @StateObject private var camera = Camera()
+    @ObservedObject private var uploader = Uploader.shared
     @Environment(\.dismiss) private var dismiss
     @State private var reviewing = false
     @State private var dialOpen = false
@@ -317,6 +364,7 @@ struct Recorder: View {
                     if !camera.recording { qualityRow }
                     formatPill
                     statusLine
+                    sendingLine
                 }
                 .padding(.horizontal, 16)
 
@@ -354,8 +402,8 @@ struct Recorder: View {
                        delete: { camera.removeTake($0) })
         }
         .onChange(of: reviewing) { _, isReviewing in if !exiting { camera.setPreviewActive(!isReviewing) } }
-        .onAppear { camera.start(); UIApplication.shared.isIdleTimerDisabled = true }
-        .onDisappear { camera.stop(); UIApplication.shared.isIdleTimerDisabled = Uploader.shared.isBusy }
+        .onAppear { Uploader.recorderOpen = true; camera.start(); UIApplication.shared.isIdleTimerDisabled = true }
+        .onDisappear { Uploader.recorderOpen = false; camera.stop(); UIApplication.shared.isIdleTimerDisabled = Uploader.shared.isBusy }
         .onReceive(NotificationCenter.default.publisher(for: AVAudioSession.routeChangeNotification)) { _ in camera.refresh() }
         .confirmationDialog("Script", isPresented: $scriptDialogOpen, titleVisibility: .visible) {
             if UIImagePickerController.isSourceTypeAvailable(.camera) {
@@ -629,6 +677,31 @@ struct Recorder: View {
                     .buttonStyle(.plain)
                 }
             }
+        }
+    }
+
+    /// The takes still on their way to CutAI. The home screen is covered while you record, so the progress
+    /// shows here too. Nothing is shown when nothing is sending.
+    @ViewBuilder private var sendingLine: some View {
+        if uploader.phase == .uploading || uploader.phase == .failed {
+            VStack(spacing: 4) {
+                Text(uploader.message)
+                    .font(.system(size: 12, weight: .semibold))
+                    .foregroundColor(.white)
+                    .multilineTextAlignment(.center)
+                if uploader.phase == .uploading {
+                    ProgressView(value: uploader.fraction)
+                        .tint(.white)
+                        .frame(width: 180)
+                }
+                if uploader.waiting > 0 {
+                    Text("\(uploader.waiting) more waiting to be sent")
+                        .font(.system(size: 11, weight: .medium))
+                        .foregroundColor(.white.opacity(0.8))
+                }
+            }
+            .padding(.horizontal, 12).padding(.vertical, 6)
+            .background(glassFill, in: RoundedRectangle(cornerRadius: 14))
         }
     }
 
